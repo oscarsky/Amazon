@@ -1178,17 +1178,21 @@ async function fetchIherbHtml(productUrl, key) {
   headers['Accept'] = 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8';
   headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.8';
   try {
-    const r = await axios.get(productUrl, { headers, timeout: 15000, decompress: true, maxRedirects: 5 });
+    const r = await axios.get(productUrl, { headers, timeout: 12000, decompress: true, maxRedirects: 5 });
     const html = typeof r.data === 'string' ? r.data : '';
     if (html && !/Just a moment|cf-challenge/i.test(html)) return html;
   } catch (e) { /* fallthrough */ }
-  throw new Error('iHerb 商品页启用了 Cloudflare 人机验证：请在服务端配置 SCRAPERAPI_KEY（ScraperAPI）后重试');
+  throw new Error('iHerb 商品页被 Cloudflare 人机验证拦截（需在服务端配置 SCRAPERAPI_KEY 才能抓取）');
 }
 
 async function scrapeIherb(productUrl) {
   const key = (process.env.SCRAPERAPI_KEY || '').trim();
   const html = await fetchIherbHtml(productUrl, key);
+  return parseIherbHtml(html, productUrl);
+}
 
+// 解析 iHerb 商品页 HTML（也用于用户手动粘贴源码）
+function parseIherbHtml(html, productUrl) {
   const $ = cheerio.load(html);
   const ld = [];
   $('script[type="application/ld+json"]').each((_, el) => {
@@ -1239,7 +1243,7 @@ async function scrapeIherb(productUrl) {
   const bullets = [];
   $('ul li').each((_, el) => {
     const t = cleanText($(el).text());
-    if (t && t.length > 10 && t.length < 200 && bullets.length < 8 && !/评论|评分|配送|退货|政策/.test(t)) bullets.push(t);
+    if (t && t.length > 6 && t.length < 200 && bullets.length < 8 && !/评论|评分|配送|退货|政策/.test(t)) bullets.push(t);
   });
 
   const dimsMatch = html.match(/(\d+)\s*(?:Veg\s*Capsules|Capsules|Tablets|Softgels|粒|片)/i);
@@ -1273,6 +1277,22 @@ app.post('/api/scrape', async (req, res) => {
     res.json({ ok: true, data });
   } catch (e) {
     res.status(500).json({ error: e.message });
+  }
+});
+
+// 解析用户手动粘贴的网页源码（用于 Cloudflare 拦截的站点，如 iHerb）
+app.post('/api/scrape-html', (req, res) => {
+  const body = req.body || {};
+  const html = String(body.html || '');
+  const url = String(body.url || '').trim();
+  if (!html || html.length < 200) {
+    return res.status(400).json({ error: '请粘贴完整的网页源码（页面右键查看源代码后全选复制）' });
+  }
+  try {
+    const data = parseIherbHtml(html, url);
+    res.json({ ok: true, data });
+  } catch (e) {
+    res.status(500).json({ error: '解析失败：' + e.message });
   }
 });
 
@@ -1570,6 +1590,19 @@ const INDEX_HTML = `<!DOCTYPE html>
     <button id="scrapeBtn" onclick="doScrape()">开始采集</button>
   </div>
 
+  <!-- 手动粘贴源码（用于 Cloudflare 拦截的站点） -->
+  <div id="pastePanel" style="display:none;background:#fff;border:1px solid #ffd8a8;border-radius:10px;padding:14px 16px;margin:-10px 0 18px">
+    <div style="font-size:13px;color:#8a5a00;line-height:1.7;margin-bottom:8px">
+      <b>iHerb 启用了 Cloudflare 人机验证</b>，服务器无法直接抓取。请按下面 3 步操作：<br>
+      1. 浏览器打开该商品页 → 2. 按 <b>Ctrl+U</b>（Mac：<b>Option+Cmd+U</b>）查看网页源代码 → 3. <b>Ctrl+A</b> 全选、<b>Ctrl+C</b> 复制，粘贴到下面框里
+    </div>
+    <textarea id="pasteHtml" rows="5" placeholder="在这里粘贴网页源代码（Ctrl+V）..." style="width:100%;box-sizing:border-box;border:1px solid #ddd;border-radius:8px;padding:10px;font-size:12px;font-family:monospace;resize:vertical"></textarea>
+    <div style="margin-top:8px">
+      <button onclick="parsePastedHtml()" style="padding:8px 18px;border:none;border-radius:6px;background:#ff9900;color:#111;font-weight:600;cursor:pointer">解析粘贴的网页</button>
+      <button onclick="document.getElementById('pastePanel').style.display='none'" style="padding:8px 14px;border:1px solid #ddd;border-radius:6px;background:#fff;cursor:pointer;margin-left:8px">关闭</button>
+    </div>
+  </div>
+
   <!-- 进度条 -->
   <div class="progress-wrap" id="progressWrap">
     <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
@@ -1778,6 +1811,7 @@ async function doScrape(){
   if(!url){ toast('请输入链接'); return; }
   // 隐藏上一次的错误指引
   document.getElementById('errorGuide').style.display = 'none';
+  document.getElementById('pastePanel').style.display = 'none';
   const btn = document.getElementById('scrapeBtn');
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 采集中...';
@@ -1802,6 +1836,8 @@ async function doScrape(){
     const json = await resp.json();
     if(!resp.ok || !json.ok){
       failProgress(json.error || '采集失败');
+      // iHerb 被 Cloudflare 拦截时，提供手动粘贴源码的入口
+      if(/iherb\.com/i.test(url)) document.getElementById('pastePanel').style.display = 'block';
       return;
     }
     renderResult(json.data);
@@ -1812,6 +1848,22 @@ async function doScrape(){
     btn.disabled = false;
     btn.textContent = '重新采集';
   }
+}
+
+async function parsePastedHtml(){
+  const html = document.getElementById('pasteHtml').value.trim();
+  const url = document.getElementById('urlInput').value.trim();
+  if(html.length < 200){ toast('请先粘贴完整的网页源代码'); return; }
+  try{
+    const resp = await fetch('/api/scrape-html',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url, html})});
+    const json = await resp.json();
+    if(!resp.ok || !json.ok){ toast(json.error || '解析失败'); return; }
+    document.getElementById('pastePanel').style.display = 'none';
+    document.getElementById('errorGuide').style.display = 'none';
+    renderResult(json.data);
+    finishProgress();
+    toast('解析成功');
+  }catch(e){ toast('解析失败: ' + e.message); }
 }
 
 function renderResult(d){
