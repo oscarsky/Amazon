@@ -1146,24 +1146,48 @@ app.get('/', (req, res) => {
 });
 
 // ===== iHerb 抓取（商品页有 Cloudflare 人机验证，需可执行 JS 的抓取通道）=====
-async function scrapeIherb(productUrl) {
+// 通过 ScraperAPI 抓取（可绕过 Cloudflare）。先普通模式（快），失败再加 JS 渲染
+async function scraperApiGet(target, key, render) {
+  const params = { api_key: key, url: target, keep_headers: 'true' };
+  if (render) params.render = 'true';
+  const r = await axios.get('https://api.scraperapi.com/', {
+    params,
+    timeout: render ? 16000 : 10000,
+    decompress: true,
+    maxRedirects: 5,
+  });
+  const body = typeof r.data === 'string' ? r.data : '';
+  if (/^\s*\{/.test(body) && /"error"|"message"/i.test(body.slice(0, 300)) && !/application\/ld\+json|<html/i.test(body)) {
+    throw new Error(body.slice(0, 200));
+  }
+  return body;
+}
+
+async function fetchIherbHtml(productUrl, key) {
+  if (key) {
+    let html = '';
+    try { html = await scraperApiGet(productUrl, key, false); } catch (e) { /* 继续尝试渲染模式 */ }
+    if (html && !/Just a moment|cf-challenge|challenge-platform/i.test(html)) return html;
+    html = await scraperApiGet(productUrl, key, true);
+    if (!html || /Just a moment|cf-challenge/i.test(html)) {
+      throw new Error('ScraperAPI 未能通过 iHerb 的人机验证，请检查账户额度或稍后重试');
+    }
+    return html;
+  }
   const headers = buildHeaders();
   headers['Accept'] = 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8';
   headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.8';
-  let html = '';
   try {
     const r = await axios.get(productUrl, { headers, timeout: 15000, decompress: true, maxRedirects: 5 });
-    html = typeof r.data === 'string' ? r.data : '';
-  } catch (e) {
-    const st = e.response && e.response.status;
-    if (st === 403 || st === 503) {
-      throw new Error('iHerb 商品页启用了 Cloudflare 人机验证，服务器直接抓取被拦截（需借助可执行 JS 的抓取代理服务）');
-    }
-    throw new Error('iHerb 抓取失败：' + e.message);
-  }
-  if (!html || html.includes('Just a moment') || html.includes('cf-challenge')) {
-    throw new Error('iHerb 商品页启用了 Cloudflare 人机验证，服务器直接抓取被拦截（需借助可执行 JS 的抓取代理服务）');
-  }
+    const html = typeof r.data === 'string' ? r.data : '';
+    if (html && !/Just a moment|cf-challenge/i.test(html)) return html;
+  } catch (e) { /* fallthrough */ }
+  throw new Error('iHerb 商品页启用了 Cloudflare 人机验证：请在服务端配置 SCRAPERAPI_KEY（ScraperAPI）后重试');
+}
+
+async function scrapeIherb(productUrl) {
+  const key = (process.env.SCRAPERAPI_KEY || '').trim();
+  const html = await fetchIherbHtml(productUrl, key);
 
   const $ = cheerio.load(html);
   const ld = [];
