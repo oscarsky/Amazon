@@ -1145,13 +1145,107 @@ app.get('/', (req, res) => {
   res.type('html').send(INDEX_HTML);
 });
 
+// ===== iHerb 抓取（商品页有 Cloudflare 人机验证，需可执行 JS 的抓取通道）=====
+async function scrapeIherb(productUrl) {
+  const headers = buildHeaders();
+  headers['Accept'] = 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8';
+  headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.8';
+  let html = '';
+  try {
+    const r = await axios.get(productUrl, { headers, timeout: 15000, decompress: true, maxRedirects: 5 });
+    html = typeof r.data === 'string' ? r.data : '';
+  } catch (e) {
+    const st = e.response && e.response.status;
+    if (st === 403 || st === 503) {
+      throw new Error('iHerb 商品页启用了 Cloudflare 人机验证，服务器直接抓取被拦截（需借助可执行 JS 的抓取代理服务）');
+    }
+    throw new Error('iHerb 抓取失败：' + e.message);
+  }
+  if (!html || html.includes('Just a moment') || html.includes('cf-challenge')) {
+    throw new Error('iHerb 商品页启用了 Cloudflare 人机验证，服务器直接抓取被拦截（需借助可执行 JS 的抓取代理服务）');
+  }
+
+  const $ = cheerio.load(html);
+  const ld = [];
+  $('script[type="application/ld+json"]').each((_, el) => {
+    try { ld.push(JSON.parse($(el).text())); } catch (e) { /* ignore */ }
+  });
+  let product = null;
+  for (const item of ld) {
+    const arr = Array.isArray(item) ? item : [item];
+    for (const it of arr) {
+      if (it && /Product/i.test(it['@type'] || '')) { product = it; break; }
+    }
+    if (product) break;
+  }
+
+  const title = cleanText(t2s(
+    (product && product.name) ||
+    ($('h1').first().text()) ||
+    ($('title').text()) || ''
+  ));
+  let images = [];
+  if (product && product.image) {
+    images = (Array.isArray(product.image) ? product.image : [product.image])
+      .map(u => String(u).replace(/_(\d+)x(\d+)?/, '_SL1500_'))
+      .filter(Boolean);
+  }
+  if (!images.length) {
+    $('img').each((_, el) => {
+      const src = $(el).attr('src') || '';
+      if (/iherb|cloud\.igift|s\d\.iherb/i.test(src) && !/logo|icon|banner/i.test(src)) images.push(src);
+    });
+  }
+  images = [...new Set(images)].slice(0, 15);
+
+  let price = null;
+  if (product && product.offers) {
+    const o = Array.isArray(product.offers) ? product.offers[0] : product.offers;
+    if (o && o.price) price = (o.priceCurrency === 'CNY' ? 'CNY ' : '$') + o.price;
+  }
+  if (!price) {
+    const t = cleanText($('[data-testid="price"], .price, #price').first().text());
+    if (t && /\d/.test(t)) price = t;
+  }
+
+  const brand = cleanText(
+    (product && product.brand && (product.brand.name || product.brand)) ||
+    ($('[itemprop="brand"]').first().text()) || ''
+  );
+  const bullets = [];
+  $('ul li').each((_, el) => {
+    const t = cleanText($(el).text());
+    if (t && t.length > 10 && t.length < 200 && bullets.length < 8 && !/评论|评分|配送|退货|政策/.test(t)) bullets.push(t);
+  });
+
+  const dimsMatch = html.match(/(\d+)\s*(?:Veg\s*Capsules|Capsules|Tablets|Softgels|粒|片)/i);
+  const dimensions = dimsMatch ? cleanText(dimsMatch[0]) : '';
+  const specsMatch = html.match(/(?:规格|Size)[^<]{0,20}/i);
+
+  return {
+    title,
+    price,
+    priceDetail: { total: price, unit: price, shipping: null, importFee: null },
+    bullets: [...new Set(bullets)].slice(0, 6),
+    images,
+    video: { ok: false, mp4Ready: false, hlsUrl: null, mp4Url: null },
+    brand,
+    dimensions: dimensions || (specsMatch ? cleanText(specsMatch[0]) : ''),
+    variants: [],
+    url: productUrl,
+    _debug: { source: 'iherb', galleryFinal: images.length, variantCount: 0, translated: false },
+  };
+}
+
 app.post('/api/scrape', async (req, res) => {
   const productUrl = (req.body && req.body.url || '').trim();
-  if (!productUrl || !productUrl.includes('amazon.')) {
-    return res.status(400).json({ error: '请输入有效的亚马逊商品链接' });
+  const isAmazon = /amazon\./i.test(productUrl);
+  const isIherb = /iherb\.com/i.test(productUrl);
+  if (!productUrl || (!isAmazon && !isIherb)) {
+    return res.status(400).json({ error: '请输入亚马逊或 iHerb 商品链接' });
   }
   try {
-    const data = await scrape(productUrl);
+    const data = isIherb ? await scrapeIherb(productUrl) : await scrape(productUrl);
     res.json({ ok: true, data });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1448,7 +1542,7 @@ const INDEX_HTML = `<!DOCTYPE html>
   </header>
 
   <div class="search-box">
-    <input id="urlInput" type="text" placeholder="请输入亚马逊商品链接，例如 https://www.amazon.com/dp/xxxx" value="https://www.amazon.com/dp/B0F1TFC28B">
+    <input id="urlInput" type="text" placeholder="请输入亚马逊或 iHerb 商品链接，例如 https://www.amazon.com/dp/xxxx" value="https://www.amazon.com/dp/B0F1TFC28B">
     <button id="scrapeBtn" onclick="doScrape()">开始采集</button>
   </div>
 
