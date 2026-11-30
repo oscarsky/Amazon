@@ -1217,7 +1217,8 @@ function parseIherbHtml(html, productUrl) {
   $('meta[property="og:image"]').each((_, el) => {
     let u = $(el).attr('content') || '';
     if (!u || /\/cms\/|\/logo\/|banner|icon/i.test(u)) return;
-    u = u.replace(/(\/images\/.+?)\/(s|m)\/([^/]+)$/, '$1/l/$3');
+    u = u.replace(/(\/images\/.+?)\/(s|m)\/([^/]+)$/, '$1/l/$3')
+         .replace('/image/upload/f_auto,q_auto:eco/', '/image/upload/f_jpg,q_90/');
     if (!images.includes(u)) images.push(u);
   });
 
@@ -1341,17 +1342,43 @@ app.post('/api/debug-images', async (req, res) => {
   }
 });
 
+// 图片下载允许的域名（亚马逊 / iHerb 及其 CDN）
+function isAllowedImageUrl(u) {
+  try {
+    const host = new URL(u).hostname.toLowerCase();
+    return /(^|\.)media-amazon\.com$/.test(host)
+        || /(^|\.)images-iherb\.com$/.test(host)
+        || /(^|\.)iherb\.com$/.test(host)
+        || /(^|\.)cloudinary\.com$/.test(host);
+  } catch (e) {
+    return false;
+  }
+}
+
+// 按域名生成下载用的请求头
+function imageDownloadHeaders(u) {
+  if (/iherb|cloudinary/i.test(u)) {
+    return {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      'Referer': 'https://cn.iherb.com/',
+    };
+  }
+  return buildHeaders();
+}
+
 // 单张图片代理下载
 app.get('/api/proxy_image', async (req, res) => {
   const imgUrl = (req.query.url || '').trim();
-  if (!imgUrl || !imgUrl.includes('media-amazon.com')) {
+  if (!imgUrl || !isAllowedImageUrl(imgUrl)) {
     return res.status(400).json({ error: '无效的图片地址' });
   }
   try {
     const r = await axios.get(imgUrl, {
-      headers: buildHeaders(),
+      headers: imageDownloadHeaders(imgUrl),
       responseType: 'stream',
       timeout: 30000,
+      maxRedirects: 5,
     });
     const name = path.basename(new URL(imgUrl).pathname) || 'image.jpg';
     res.setHeader('Content-Type', r.headers['content-type'] || 'image/jpeg');
@@ -1380,9 +1407,10 @@ app.post('/api/download_all_images', async (req, res) => {
   for (const imgUrl of images) {
     try {
       const r = await axios.get(imgUrl, {
-        headers: buildHeaders(),
+        headers: imageDownloadHeaders(imgUrl),
         responseType: 'arraybuffer',
         timeout: 30000,
+        maxRedirects: 5,
       });
       // 用 URL 里的默认文件名，同文件多份时自动加 _1 / _2 后缀
       let name = path.basename(new URL(imgUrl).pathname);
@@ -1941,7 +1969,7 @@ function renderResult(d){
 
   // 视频
   const vidEl = document.getElementById('fVideo');
-  if(d.video){
+  if(d.video && (d.video.master || d.video.stream720 || d.video.mp4Ready)){
     vidEl.classList.remove('placeholder');
     if(d.video.mp4Ready && d.video.mp4Path){
       // 预转换成功 — 直接用后端已转好的 mp4 下载接口
