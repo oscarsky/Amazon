@@ -1147,12 +1147,20 @@ app.get('/', (req, res) => {
 
 // ===== iHerb 抓取（商品页有 Cloudflare 人机验证，需可执行 JS 的抓取通道）=====
 // 通过 ScraperAPI 抓取（可绕过 Cloudflare）。先普通模式（快），失败再加 JS 渲染
+const IHERB_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+  'Cookie': 'iher-pref1=lan=zh-CN&sccode=CN&scurcode=CNY&storeid=0',
+};
+
 async function scraperApiGet(target, key, render) {
   const params = { api_key: key, url: target, keep_headers: 'true' };
   if (render) params.render = 'true';
   const r = await axios.get('https://api.scraperapi.com/', {
     params,
-    timeout: render ? 16000 : 10000,
+    headers: IHERB_HEADERS,
+    timeout: render ? 15000 : 14000,
     decompress: true,
     maxRedirects: 5,
   });
@@ -1163,13 +1171,19 @@ async function scraperApiGet(target, key, render) {
   return body;
 }
 
+function isIherbOk(html) {
+  if (!html || html.length < 20000) return false;
+  if (/Just a moment\.\.\.|cf-browser-verification|Checking your browser/i.test(html)) return false;
+  return /og:title|<h1/i.test(html);
+}
+
 async function fetchIherbHtml(productUrl, key) {
   if (key) {
     let html = '';
     try { html = await scraperApiGet(productUrl, key, false); } catch (e) { /* 继续尝试渲染模式 */ }
-    if (html && !/Just a moment|cf-challenge|challenge-platform/i.test(html)) return html;
+    if (isIherbOk(html)) return html;
     html = await scraperApiGet(productUrl, key, true);
-    if (!html || /Just a moment|cf-challenge/i.test(html)) {
+    if (!isIherbOk(html)) {
       throw new Error('ScraperAPI 未能通过 iHerb 的人机验证，请检查账户额度或稍后重试');
     }
     return html;
@@ -1180,7 +1194,7 @@ async function fetchIherbHtml(productUrl, key) {
   try {
     const r = await axios.get(productUrl, { headers, timeout: 12000, decompress: true, maxRedirects: 5 });
     const html = typeof r.data === 'string' ? r.data : '';
-    if (html && !/Just a moment|cf-challenge/i.test(html)) return html;
+    if (isIherbOk(html)) return html;
   } catch (e) { /* fallthrough */ }
   throw new Error('iHerb 商品页被 Cloudflare 人机验证拦截（需在服务端配置 SCRAPERAPI_KEY 才能抓取）');
 }
@@ -1194,71 +1208,59 @@ async function scrapeIherb(productUrl) {
 // 解析 iHerb 商品页 HTML（也用于用户手动粘贴源码）
 function parseIherbHtml(html, productUrl) {
   const $ = cheerio.load(html);
-  const ld = [];
-  $('script[type="application/ld+json"]').each((_, el) => {
-    try { ld.push(JSON.parse($(el).text())); } catch (e) { /* ignore */ }
+  const meta = (p) => { const el = $(`meta[property="${p}"]`).first(); return el.length ? (el.attr('content') || '') : ''; };
+
+  const title = cleanText(meta('og:title') || $('h1').first().text() || $('title').text() || '');
+
+  // 主图：og:image，排除横幅/图标；尺寸段 s/m 换成 l（高清）
+  const images = [];
+  $('meta[property="og:image"]').each((_, el) => {
+    let u = $(el).attr('content') || '';
+    if (!u || /\/cms\/|\/logo\/|banner|icon/i.test(u)) return;
+    u = u.replace(/(\/images\/.+?)\/(s|m)\/([^/]+)$/, '$1/l/$3');
+    if (!images.includes(u)) images.push(u);
   });
-  let product = null;
-  for (const item of ld) {
-    const arr = Array.isArray(item) ? item : [item];
-    for (const it of arr) {
-      if (it && /Product/i.test(it['@type'] || '')) { product = it; break; }
-    }
-    if (product) break;
-  }
 
-  const title = cleanText(t2s(
-    (product && product.name) ||
-    ($('h1').first().text()) ||
-    ($('title').text()) || ''
-  ));
-  let images = [];
-  if (product && product.image) {
-    images = (Array.isArray(product.image) ? product.image : [product.image])
-      .map(u => String(u).replace(/_(\d+)x(\d+)?/, '_SL1500_'))
-      .filter(Boolean);
-  }
-  if (!images.length) {
-    $('img').each((_, el) => {
-      const src = $(el).attr('src') || '';
-      if (/iherb|cloud\.igift|s\d\.iherb/i.test(src) && !/logo|icon|banner/i.test(src)) images.push(src);
-    });
-  }
-  images = [...new Set(images)].slice(0, 15);
-
-  let price = null;
-  if (product && product.offers) {
-    const o = Array.isArray(product.offers) ? product.offers[0] : product.offers;
-    if (o && o.price) price = (o.priceCurrency === 'CNY' ? 'CNY ' : '$') + o.price;
-  }
+  // 价格（页面 data-discount-price 形如 ¥93.73）
+  let price = '';
+  const dp = $('[data-discount-price]').first().attr('data-discount-price');
+  if (dp) price = cleanText(dp);
   if (!price) {
-    const t = cleanText($('[data-testid="price"], .price, #price').first().text());
-    if (t && /\d/.test(t)) price = t;
+    const m = html.match(/prc:\s*"([^"]+)"/) || html.match(/"price"\s*:\s*"([\d.,]+)"/);
+    if (m) price = cleanText(m[1] || m[2] || '');
+  }
+  if (/^[¥￥]/.test(price)) price = 'CNY ' + price.replace(/^[¥￥]\s*/, '');
+  else if (/^\d/.test(price)) price = 'CNY ' + price;
+
+  // 品牌（页面显示「生产商： NOW Foods」）
+  let brand = cleanText($('#brand a').first().text());
+  if (!brand) {
+    const bm = $('#brand').first().text().replace(/^\s*生产商[：:]\s*/, '');
+    brand = cleanText(bm).slice(0, 40);
   }
 
-  const brand = cleanText(
-    (product && product.brand && (product.brand.name || product.brand)) ||
-    ($('[itemprop="brand"]').first().text()) || ''
-  );
+  // 五点：产品概述的列表项
   const bullets = [];
-  $('ul li').each((_, el) => {
+  $('#product-overview li').each((_, el) => {
     const t = cleanText($(el).text());
-    if (t && t.length > 6 && t.length < 200 && bullets.length < 8 && !/评论|评分|配送|退货|政策/.test(t)) bullets.push(t);
+    if (t && t.length <= 60 && !bullets.includes(t)) bullets.push(t);
   });
 
-  const dimsMatch = html.match(/(\d+)\s*(?:Veg\s*Capsules|Capsules|Tablets|Softgels|粒|片)/i);
-  const dimensions = dimsMatch ? cleanText(dimsMatch[0]) : '';
-  const specsMatch = html.match(/(?:规格|Size)[^<]{0,20}/i);
+  // 规格（优先取标题尾部的含量，如「120 粒」）
+  let dimensions = '';
+  const dm = title.match(/(\d+\s*(?:粒|片|胶囊|软胶囊|毫升|毫克|Veg\s*Capsules|Capsules|Tablets|Softgels|fl\s*oz|oz)[^,，]*)\s*$/i)
+          || title.match(/(\d+\s*(?:粒|片|胶囊|Veg\s*Capsules|Capsules|Tablets|Softgels|mg|毫克))/i);
+  if (dm) dimensions = cleanText(dm[1]);
 
   return {
     title,
-    price,
-    priceDetail: { total: price, unit: price, shipping: null, importFee: null },
-    bullets: [...new Set(bullets)].slice(0, 6),
-    images,
+    price: price || null,
+    priceDetail: { total: price || null, unit: price || null, shipping: null, importFee: null },
+    bullets: [...new Set(bullets)].slice(0, 8),
+    images: images.slice(0, 20),
     video: { ok: false, mp4Ready: false, hlsUrl: null, mp4Url: null },
     brand,
-    dimensions: dimensions || (specsMatch ? cleanText(specsMatch[0]) : ''),
+    dimensions,
     variants: [],
     url: productUrl,
     _debug: { source: 'iherb', galleryFinal: images.length, variantCount: 0, translated: false },
