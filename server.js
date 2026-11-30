@@ -1177,6 +1177,122 @@ function isIherbOk(html) {
   return /og:title|<h1/i.test(html);
 }
 
+// ===== iHerb 免费采集通道：官方目录 GraphQL 接口（0 额度，不经过 Cloudflare）=====
+const IHERB_GQL_ENDPOINT = 'https://graphql-catalog.app.iherb.com/graphql?country=CN&currency=CNY&language=zh-CN';
+const IHERB_GQL_HEADERS = {
+  'Content-Type': 'application/json',
+  'User-Agent': IHERB_HEADERS['User-Agent'],
+  'Accept': 'application/json',
+  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+  'Origin': 'https://cn.iherb.com',
+  'Referer': 'https://cn.iherb.com/',
+};
+const IHERB_GQL_QUERY = `query Product($id: Int!) {
+  product(id: $id) {
+    id
+    name
+    productName
+    partNumber
+    packageQuantity
+    brand { name url }
+    price { list { formatted value } }
+    images { urls { primary(size: 1000) list(size: 1000) } }
+    content { description ingredients warnings supplementFacts suggestedUse }
+    attributes { attribute { label } attributeValue { label } }
+  }
+}`;
+
+// 从商品链接里取商品 ID（.../pr/<slug>/878）
+function parseIherbProductId(productUrl) {
+  const segs = String(productUrl).split(/[/?#]/).filter(Boolean);
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (/^\d+$/.test(segs[i])) return parseInt(segs[i], 10);
+  }
+  return null;
+}
+
+async function fetchIherbProductGraphql(id) {
+  const r = await axios.post(IHERB_GQL_ENDPOINT, { query: IHERB_GQL_QUERY, variables: { id } }, {
+    headers: IHERB_GQL_HEADERS,
+    timeout: 12000,
+    validateStatus: () => true,
+  });
+  if (r.data && Array.isArray(r.data.errors) && r.data.errors.length) {
+    throw new Error('iHerb GraphQL: ' + (r.data.errors[0].message || 'error'));
+  }
+  const p = r.data && r.data.data && r.data.data.product;
+  if (!p || !p.id) throw new Error('iHerb GraphQL 未返回商品数据');
+  return p;
+}
+
+// iHerb 图片 → S3 原图直链（去掉 Cloudinary 转换参数，避免 AVIF、保持高清）
+function toIherbOriginalImage(u) {
+  if (!u) return '';
+  u = String(u).replace(/^http:\/\//, 'https://');
+  // Cloudinary 转换链接：.../image/upload/<transform>/images/<path>
+  let m = u.match(/images-iherb\.com\/image\/upload\/.+?\/images\/(.+)$/);
+  if (m) return 'https://s3.images-iherb.com/' + m[1];
+  // 已经是 s3 直链：中国区会多带一段 /images/，需要去掉
+  m = u.match(/^https:\/\/s3\.images-iherb\.com\/images\/(.+)$/);
+  if (m) return 'https://s3.images-iherb.com/' + m[1];
+  return u;
+}
+
+function htmlToList(html) {
+  if (!html) return [];
+  const out = [];
+  const re = /<li[^>]*>([\s\S]*?)<\/li>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const t = cleanText(m[1].replace(/<[^>]+>/g, ' '));
+    if (t) out.push(t);
+  }
+  return out;
+}
+
+function normalizeIherbPriceText(s) {
+  s = cleanText(s || '');
+  return s.replace(/^[¥￥]\s*/, 'CNY ');
+}
+
+function iherbGraphqlToData(p, productUrl, translated) {
+  const brand = cleanText((p.brand && p.brand.name) || '');
+  const name = cleanText(p.name || '');
+  let title = name;
+  if (brand && name && !name.toLowerCase().startsWith(brand.toLowerCase())) title = brand + ', ' + name;
+  else if (brand) title = brand;
+
+  const priceRaw = (p.price && p.price.list && p.price.list.formatted) || '';
+  const price = normalizeIherbPriceText(priceRaw);
+
+  const imgs = ((p.images && p.images.urls && p.images.urls.list) || [])
+    .map(toIherbOriginalImage).filter(Boolean);
+  const images = [];
+  for (const u of imgs) if (!images.includes(u)) images.push(u);
+
+  const bullets = htmlToList(p.content && p.content.description);
+
+  let dimensions = '';
+  const dm = name.match(/(\d+\s*(?:粒|片|颗|袋|支|瓶|毫升|毫克|mcg|mg|oz|Capsules|Tablets|Softgels|Count|ct)[^,，]*)\s*$/i)
+          || name.match(/(\d+\s*(?:粒|片|颗|毫升|毫克|mcg|mg))/i);
+  if (dm) dimensions = cleanText(dm[1]);
+  if (!dimensions && p.packageQuantity) dimensions = cleanText(p.packageQuantity);
+
+  return {
+    title: t2s(title),
+    price: price || null,
+    priceDetail: { total: price || null, unit: null, shipping: null, importFee: null },
+    bullets: bullets.slice(0, 10),
+    images: images.slice(0, 20),
+    video: { ok: false, mp4Ready: false, hlsUrl: null, mp4Url: null },
+    brand,
+    dimensions,
+    variants: [],
+    url: productUrl,
+    _debug: { source: 'iherb-graphql', productId: p.id, graphqlImages: imgs.length, translated: !!translated },
+  };
+}
+
 async function fetchIherbHtml(productUrl, key) {
   if (key) {
     let html = '';
@@ -1200,6 +1316,21 @@ async function fetchIherbHtml(productUrl, key) {
 }
 
 async function scrapeIherb(productUrl) {
+  // 优先走官方 GraphQL（免费、约 0.4s），失败才退回 ScraperAPI（消耗额度）
+  const id = parseIherbProductId(productUrl);
+  if (id) {
+    try {
+      const p = await fetchIherbProductGraphql(id);
+      let translated = false;
+      if (p.name && !/[\u4e00-\u9fa5]/.test(p.name)) {
+        try {
+          const zh = await translateToZh(p.name);
+          if (zh && zh !== p.name) { p.name = zh; translated = true; }
+        } catch (e) { /* 翻译失败则保留原文 */ }
+      }
+      return iherbGraphqlToData(p, productUrl, translated);
+    } catch (e) { /* 走 ScraperAPI 兜底 */ }
+  }
   const key = (process.env.SCRAPERAPI_KEY || '').trim();
   const html = await fetchIherbHtml(productUrl, key);
   return parseIherbHtml(html, productUrl);
@@ -1217,8 +1348,8 @@ function parseIherbHtml(html, productUrl) {
   $('meta[property="og:image"]').each((_, el) => {
     let u = $(el).attr('content') || '';
     if (!u || /\/cms\/|\/logo\/|banner|icon/i.test(u)) return;
-    u = u.replace(/(\/images\/.+?)\/(s|m)\/([^/]+)$/, '$1/l/$3')
-         .replace('/image/upload/f_auto,q_auto:eco/', '/image/upload/f_jpg,q_90/');
+    u = u.replace(/(\/images\/.+?)\/(s|m)\/([^/]+)$/, '$1/l/$3');
+    u = toIherbOriginalImage(u);
     if (!images.includes(u)) images.push(u);
   });
 
@@ -1360,7 +1491,8 @@ function imageDownloadHeaders(u) {
   if (/iherb|cloudinary/i.test(u)) {
     return {
       'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      // 只接受 JPEG，避免 S3/Cloudinary 依据 Accept 返回 WebP/AVIF
+      'Accept': 'image/jpeg,image/png,image/*;q=0.8',
       'Referer': 'https://cn.iherb.com/',
     };
   }
