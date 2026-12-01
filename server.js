@@ -2084,7 +2084,7 @@ function renderResult(d){
     currentImages.forEach((src,i)=>{
       const dl = '/api/proxy_image?url=' + encodeURIComponent(src);
       html += '<div class="media-item-wrap" style="position:relative">';
-      html += '<a class="media-item" href="'+dl+'" download><img src="'+src+'" alt="主图'+(i+1)+'" loading="lazy" onerror="this.style.opacity=.3"><div class="dl-overlay"><span>⬇ 下载</span></div></a>';
+      html += '<a class="media-item" href="'+dl+'" download="'+(i+1)+'.jpg"><img src="'+src+'" alt="主图'+(i+1)+'" loading="lazy" onerror="this.style.opacity=.3"><div class="dl-overlay"><span>⬇ 下载</span></div></a>';
       html += '<input type="checkbox" class="img-sel" data-idx="'+i+'" checked onchange="updateSelBtn()" style="position:absolute;top:6px;left:6px;z-index:10;width:18px;height:18px;cursor:pointer">';
       html += '</div>';
     });
@@ -2129,7 +2129,7 @@ function renderResult(d){
       if (v.image) {
         const src = escapeHtml(v.image);
         const dl = '/api/proxy_image?url=' + encodeURIComponent(v.image);
-        html += '<a class="sku-img" href="'+dl+'" download title="点击下载此图"><img src="'+src+'" alt="'+safeName+'" loading="lazy" onerror="this.remove()"><div class="dl-overlay"><span>⬇ 下载</span></div></a>';
+        html += '<a class="sku-img" href="'+dl+'" download="'+(i+1)+'.jpg" title="点击下载此图"><img src="'+src+'" alt="'+safeName+'" loading="lazy" onerror="this.remove()"><div class="dl-overlay"><span>⬇ 下载</span></div></a>';
         html += '<input type="checkbox" class="sku-img-sel" data-src="'+src+'" checked onchange="updateSelBtn()" style="position:absolute;top:6px;left:6px;z-index:10;width:16px;height:16px;cursor:pointer">';
       } else {
         html += '<div class="sku-noimg">无图片</div>';
@@ -2246,7 +2246,6 @@ async function downloadImageList(urls, btn){
     try{
       const dirHandle = await window.showDirectoryPicker();
       let success = 0;
-      const usedNames = new Set();
       for(let i = 0; i < urls.length; i++){
         btn.innerHTML = '<span class="spinner"></span> 保存中 ' + (i+1) + '/' + urls.length;
         try{
@@ -2255,15 +2254,10 @@ async function downloadImageList(urls, btn){
           const resp = await fetch(dlUrl);
           if(!resp.ok) continue;
           const blob = await resp.blob();
-          // 从 URL path 取默认文件名，保持原名
-          let fileName = (() => { try { return decodeURIComponent(new URL(src).pathname.split('/').pop() || ''); } catch(e){ return ''; } })();
-          if(!fileName) fileName = 'image.' + ((src.match(/\.(jpg|jpeg|png|webp)/i) || ['jpg'])[1]);
-          // 同名去重
-          if(usedNames.has(fileName)){
-            const m = fileName.match(/^(.+?)(\.[^.]+)$/);
-            if(m){ let n = 1; let cand = m[1] + '_' + n + m[2]; while(usedNames.has(cand)) cand = m[1] + '_' + (++n) + m[2]; fileName = cand; }
-          }
-          usedNames.add(fileName);
+          // 统一命名为 1.jpg、2.jpg…；同名文件会被覆盖
+          const bt = (blob.type || '').toLowerCase();
+          const ext = bt.includes('png') ? '.png' : bt.includes('webp') ? '.webp' : bt.includes('gif') ? '.gif' : '.jpg';
+          const fileName = (success + 1) + ext;
           const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
           const writable = await fileHandle.createWritable();
           await writable.write(blob);
@@ -2281,7 +2275,6 @@ async function downloadImageList(urls, btn){
   }
 
   let success = 0;
-  const usedNames = new Set();
   for(let i = 0; i < urls.length; i++){
     btn.innerHTML = '<span class="spinner"></span> 下载中 ' + (i+1) + '/' + urls.length;
     try{
@@ -2290,15 +2283,10 @@ async function downloadImageList(urls, btn){
       const resp = await fetch(dlUrl);
       if(!resp.ok) continue;
       const blob = await resp.blob();
-      // 从 URL path 取默认文件名，保持原名
-      let fileName = (() => { try { return decodeURIComponent(new URL(src).pathname.split('/').pop() || ''); } catch(e){ return ''; } })();
-      if(!fileName) fileName = 'image.' + ((src.match(/\.(jpg|jpeg|png|webp)/i) || ['jpg'])[1]);
-      // 同名去重
-      if(usedNames.has(fileName)){
-        const m = fileName.match(/^(.+?)(\.[^.]+)$/);
-        if(m){ let n = 1; let cand = m[1] + '_' + n + m[2]; while(usedNames.has(cand)) cand = m[1] + '_' + (++n) + m[2]; fileName = cand; }
-      }
-      usedNames.add(fileName);
+      // 统一命名为 1.jpg、2.jpg…
+      const bt = (blob.type || '').toLowerCase();
+      const ext = bt.includes('png') ? '.png' : bt.includes('webp') ? '.webp' : bt.includes('gif') ? '.gif' : '.jpg';
+      const fileName = (success + 1) + ext;
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = fileName;
