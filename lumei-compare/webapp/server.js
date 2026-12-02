@@ -54,8 +54,13 @@ function curlText(url) {
 
 async function fetchText(url) {
   const once = async () => (hasCurl ? curlText(url) : (await fetch(url, { headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9', cookie: COOKIE } })).text());
-  let text = await once();
-  if (text.length < 60000) { await new Promise((z) => setTimeout(z, 8000)); text = await once(); }
+  let text = '';
+  const waits = [0, 8000, 20000];
+  for (const w of waits) {
+    if (w) await new Promise((z) => setTimeout(z, w));
+    try { text = await once(); } catch (e) { text = ''; }
+    if (text.length >= 60000) return text;
+  }
   return text;
 }
 
@@ -234,10 +239,12 @@ async function probeAsin(asin) {
 }
 
 let stopFlag = false;
+let paused = false;
 
 async function compareAll() {
   state.status = { running: true, done: 0, total: state.products.length, message: '正在连接亚马逊…' };
   saveState();
+  let blockedRun = 0;
   for (let i = 0; i < state.products.length; i++) {
     if (stopFlag) break;
     const p = state.products[i];
@@ -257,6 +264,8 @@ async function compareAll() {
         const shtml = await fetchText(`https://www.amazon.com/gp/search?keywords=${encodeURIComponent(query).replace(/%20/g, '+')}&language=zh_CN`);
         if (shtml.length < 60000) {
           r.status = 'error'; r.note = '亚马逊风控验证页，请稍后重试或减少批量';
+          blockedRun += 1;
+          if (blockedRun >= 3) { paused = true; stopFlag = true; }
         } else {
           const cards = parseSearch(shtml);
           if (!cards.length) {
@@ -321,7 +330,8 @@ async function compareAll() {
     await new Promise((z) => setTimeout(z, 1500 + Math.random() * 1200));
   }
   state.status.running = false;
-  state.status.message = stopFlag ? '已停止' : '对比完成';
+  state.status.message = paused ? '亚马逊风控中，已暂停：请 10 分钟后再点「开始对比」，会跳过已完成继续补跑' : (stopFlag ? '已停止' : '对比完成');
+  paused = false;
   stopFlag = false;
   saveState();
 }
