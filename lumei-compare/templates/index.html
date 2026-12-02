@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LUMEI 淘宝 vs 亚马逊 比价看板</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">L</div>
+      <div>
+        <h1>LUMEI 店铺 · 淘宝 vs 亚马逊美国站比价</h1>
+        <p class="sub" id="subline">加载中…</p>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn" id="btn-taobao">更新淘宝商品</button>
+      <button class="btn" id="btn-amazon">更新亚马逊价格</button>
+      <button class="btn primary" id="btn-all">全部更新</button>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <button class="kpi" data-filter="all"><span class="kpi-label">商品总数</span><strong id="kpi-total">0</strong><em>店铺全部宝贝</em></button>
+    <button class="kpi" data-filter="compared"><span class="kpi-label">已完成比价</span><strong id="kpi-compared">0</strong><em>含运费 + 进口税</em></button>
+    <button class="kpi warn" data-filter="price"><span class="kpi-label">价格异常</span><strong id="kpi-price">0</strong><em>差价 &lt; ¥50 或亚马逊更贵</em></button>
+    <button class="kpi danger" data-filter="ship"><span class="kpi-label">不支持发中国</span><strong id="kpi-ship">0</strong><em>无法配送 / 无货</em></button>
+  </section>
+
+  <div class="progressbar" id="progressbar"><div id="progressfill"></div><span id="progresstext"></span></div>
+
+  <section class="controls">
+    <div class="chips" id="chips">
+      <button class="chip active" data-filter="all">全部</button>
+      <button class="chip" data-filter="price">价格异常</button>
+      <button class="chip" data-filter="ship">不支持发中国</button>
+      <button class="chip" data-filter="pending">未比价</button>
+    </div>
+    <input id="search" class="search" type="search" placeholder="搜索商品名 / 品牌 / 关键词…" autocomplete="off" />
+  </section>
+
+  <div class="legend">
+    <span><i class="dot ok"></i>正常</span>
+    <span><i class="dot warn"></i>价格异常（差价不足 ¥50 或亚马逊更贵）</span>
+    <span><i class="dot danger"></i>不支持发往中国 / 无货</span>
+    <span class="rate" id="rate"></span>
+  </div>
+
+  <main class="list" id="list"></main>
+  <div class="empty" id="empty">还没有商品数据：点右上角「更新淘宝商品」，在弹出的浏览器里登录淘宝即可。</div>
+
+  <template id="row-tpl">
+    <article class="row">
+      <div class="cell left">
+        <a class="title taobao-title" target="_blank" rel="noopener"></a>
+        <div class="price-line"><span class="price taobao-price"></span><span class="badge-id"></span></div>
+        <div class="tags left-tags"></div>
+      </div>
+      <div class="cell mid">
+        <div class="diff"></div>
+        <div class="flags"></div>
+      </div>
+      <div class="cell right">
+        <a class="title amazon-title" target="_blank" rel="noopener"></a>
+        <div class="price-line"><span class="price amazon-total"></span><span class="usd"></span></div>
+        <div class="breakdown"></div>
+        <div class="tags right-tags"></div>
+        <div class="note"></div>
+      </div>
+    </article>
+  </template>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
