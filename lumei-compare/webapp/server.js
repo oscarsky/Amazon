@@ -188,13 +188,39 @@ function buildNote(d, l, extra) {
   return (extra ? extra + '：' : '') + note;
 }
 
+const SCRAPER = 'https://37k9e4qxh70lrplucwu.traesite.cn/api/scrape';
+async function scrapeDetail(asin) {
+  try {
+    const res = await fetch(SCRAPER, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: `https://www.amazon.com/dp/${asin}` }) });
+    const j = await res.json();
+    if (!j || !j.ok || !j.data) return null;
+    const pd = j.data.priceDetail || {};
+    const num = (s) => { const m = String(s || '').match(/([\d,]+(?:\.\d{1,2})?)/); return m ? parseFloat(m[1].replace(/,/g, '')) : null; };
+    const total = num(pd.total);
+    const unit = num(pd.unit);
+    const ship = num(pd.shipping);
+    const fee = num(pd.importFee);
+    if (total == null && unit == null) return null;
+    if (ship == null && fee == null) return null; // 没有真实运费/进口费拆分时以页面解析为准
+    return { price: unit, shipping: ship, importFee: fee, total, currency: 'CNY', title: String(j.data.title || '').trim() };
+  } catch (e) { return null; }
+}
+
 async function probeAsin(asin) {
   const url = `https://www.amazon.com/dp/${String(asin).replace(/[^A-Za-z0-9]/g, '')}`;
   const phtml = await fetchText(`${url}?language=zh_CN`);
   const d = parseProduct(phtml);
+  const sd = await scrapeDetail(url.split('/dp/')[1]);
+  if (sd) {
+    if (sd.price != null) d.price = sd.price;
+    if (sd.shipping != null) d.shipping = sd.shipping;
+    if (sd.importFee != null) d.importFee = sd.importFee;
+    if (sd.total != null) d.total = sd.total;
+    d.currency = 'CNY';
+  }
   if (phtml.length < 60000) return { status: 'error', note: '亚马逊返回验证页，请稍后重试', url, matchedTitle: '', totalCny: null };
   const r = {
-    status: 'ok', query: '', matchedTitle: productTitle(phtml), url,
+    status: 'ok', query: '', matchedTitle: sd && sd.title ? sd.title : productTitle(phtml), url,
     price: d.price, currency: d.currency, shipping: d.shipping, importFee: d.importFee, total: d.total,
     shipsToChina: d.shipsToChina, inStock: d.inStock, note: '',
     updatedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
@@ -260,6 +286,18 @@ async function compareAll() {
             } else {
               r.url = chosen.url; r.matchedTitle = chosen.title;
               const d = chosen.d;
+              const asinM = chosen.url.match(/\/dp\/([A-Z0-9]{10})/);
+              if (asinM) {
+                const sd = await scrapeDetail(asinM[1]);
+                if (sd) {
+                  if (sd.price != null) d.price = sd.price;
+                  if (sd.shipping != null) d.shipping = sd.shipping;
+                  if (sd.importFee != null) d.importFee = sd.importFee;
+                  if (sd.total != null) d.total = sd.total;
+                  d.currency = 'CNY';
+                  if (sd.title) r.matchedTitle = sd.title;
+                }
+              }
               Object.assign(r, d);
               const l = landed(d);
               if (!l) { r.status = 'unavailable'; r.note = d.shipsToChina ? '页面未显示价格（可能无货）' : '无法配送至中国'; }
