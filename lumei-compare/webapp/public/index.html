@@ -13,6 +13,8 @@
 .toast{position:fixed;right:20px;bottom:20px;background:#111827;color:#fff;padding:10px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.25s;pointer-events:none;z-index:99}
 .toast.on{opacity:1;transform:none}
 .uploaded{font-size:12px;color:#16a34a}
+.fix{border:0;background:none;color:#2563eb;font-size:12px;padding:2px 0;cursor:pointer;text-decoration:underline}
+.fix:hover{color:#1d4ed8}
 </style>
 </head>
 <body>
@@ -155,6 +157,17 @@ function rowHtml(item) {
   else if (amz.status === "unavailable") add("danger", "无价格/无货");
   else if (amz.status === "error") add("gray", "抓取失败");
   node.querySelector(".note").textContent = amz.note || "";
+  const fix = document.createElement("button");
+  fix.className = "fix";
+  fix.type = "button";
+  fix.textContent = amz.url ? "价格不对？修正链接" : "手动指定亚马逊链接";
+  fix.addEventListener("click", async () => {
+    const v = prompt("粘贴这个商品的亚马逊链接或 10 位 ASIN：", amz.url || "");
+    if (!v) return;
+    const res = await fetch("/api/pin", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: item.id, url: v }) });
+    if (res.ok) { toast("已按指定链接更新"); await fetchState(); } else { toast("修正失败，请检查链接"); }
+  });
+  node.querySelector(".note").after(fix);
   return node;
 }
 

@@ -84,15 +84,33 @@ function tokens(title) {
   return out.slice(0, 9);
 }
 
+function sim(title, toks) {
+  const set = new Set((String(title || '').match(/[A-Za-z][A-Za-z0-9+\-.]*/g) || []).map((x) => x.toLowerCase()));
+  if (!toks.length) return 0;
+  return toks.filter((t) => set.has(t.toLowerCase())).length / toks.length;
+}
+
 function decode(s) {
   return String(s || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ');
 }
 
 function parseSearch(html) {
-  const asins = [];
-  for (const m of html.matchAll(/data-asin="([A-Z0-9]{10})"/g)) if (!asins.includes(m[1])) asins.push(m[1]);
-  if (!asins.length) for (const m of html.matchAll(/\/dp\/([A-Z0-9]{10})/g)) if (!asins.includes(m[1])) asins.push(m[1]);
-  return asins.slice(0, 10).map((asin) => ({ asin, title: '' }));
+  const cards = [];
+  const parts = html.split('data-asin="');
+  for (let i = 1; i < parts.length; i++) {
+    const asin = parts[i].slice(0, 10);
+    if (!/^[A-Z0-9]{10}$/.test(asin)) continue;
+    if (cards.some((c) => c.asin === asin)) continue;
+    const ctx = parts[i].slice(0, 4000);
+    let title = '';
+    for (const mm of ctx.matchAll(/alt="([^"]{15,300})"/g)) {
+      const t = decode(mm[1]).trim();
+      if (t.length > title.length && !/^(Amazon|产品图片|商品图片)/i.test(t)) title = t;
+    }
+    cards.push({ asin, title });
+    if (cards.length >= 12) break;
+  }
+  return cards;
 }
 
 function productTitle(html) {
@@ -121,19 +139,30 @@ function amount(s, cur) {
 }
 
 function parseProduct(html) {
-  const out = { price: null, currency: 'CNY', shipping: null, importFee: null, shipsToChina: true, inStock: true };
+  const out = { price: null, currency: 'CNY', shipping: null, importFee: null, total: null, shipsToChina: true, inStock: true };
+  if (!/CNY/.test(html.slice(0, 200000)) && /US\$|\$\s*\d/.test(html.slice(0, 200000))) out.currency = 'USD';
   const block = html.match(/id="corePriceDisplay_desktop_feature_div"[\s\S]{0,6000}/);
   const scope = block ? block[0] : html;
-  const m = scope.match(/<span class="a-offscreen">\s*(CNY|US\$|\$|￥|¥)\s*([\d,]+(?:\.\d{1,2})?)\s*<\/span>/)
+  const scoped = scope.match(/apex-pricetopay-value[\s\S]{0,400}?<span class="a-offscreen">\s*(CNY|US\$|\$|￥|¥)\s*([\d,]+(?:\.\d{1,2})?)\s*<\/span>/);
+  const m = scoped
+    || scope.match(/<span class="a-offscreen">\s*(CNY|US\$|\$|￥|¥)\s*([\d,]+(?:\.\d{1,2})?)\s*<\/span>/)
     || html.match(/<span class="a-offscreen">\s*(CNY|US\$|\$|￥|¥)\s*([\d,]+(?:\.\d{1,2})?)\s*<\/span>/);
   if (m) {
     out.currency = /CNY|￥|¥/.test(m[1]) ? 'CNY' : 'USD';
     out.price = amount(m[2], out.currency);
   }
-  const ship = html.match(/配送费\s*(?:CNY|US\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/) || html.match(/(?:Delivery|Shipping)\s*(?:CNY|US\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
+  const tm = html.match(/总计[\s\S]{0,500}?(?:CNY|US\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/);
+  if (tm) out.total = amount(tm[1], out.currency);
+  const ship = html.match(/配送费用为\s*(?:CNY|US\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/)
+    || html.match(/配送费\s*(?:CNY|US\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/)
+    || html.match(/(?:Delivery|Shipping)\s*(?:CNY|US\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
   if (ship) out.shipping = amount(ship[1], out.currency);
-  const fee = html.match(/进口费(?:用)?[^0-9]{0,10}(?:CNY|US\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/);
+  const fee = html.match(/进口费(?:用)?(?:为)?\s*(?:CNY|US\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/);
   if (fee) out.importFee = amount(fee[1], out.currency);
+  if (out.total != null) {
+    const resid = Math.round((out.total - (out.shipping || 0) - (out.importFee || 0)) * 100) / 100;
+    if (resid > 0) out.price = resid;
+  }
   out.shipsToChina = !/无法配送|不能配送|does not ship|cannot be shipped|not available for delivery/i.test(html);
   out.inStock = !/目前无法配送|暂时无货|Currently unavailable|无货/i.test(html);
   return out;
@@ -173,26 +202,37 @@ async function compareAll() {
           if (!cards.length) {
             r.status = 'not_found'; r.note = `搜索页 ${shtml.length} 字节但未解析到 ASIN，请重试`;
           } else {
-            const best = cards[0];
-            r.url = `https://www.amazon.com/dp/${best.asin}`;
-            const phtml = await fetchText(`${r.url}?language=zh_CN`);
-            const pt = productTitle(phtml);
-            r.matchedTitle = pt || best.title;
-            const set = new Set((pt.match(/[A-Za-z][A-Za-z0-9+\-.]*/g) || []).map((x) => x.toLowerCase()));
-            const score = toks.length ? toks.filter((t) => set.has(t.toLowerCase())).length / toks.length : 0;
-            const d = parseProduct(phtml);
+            const ranked = cards.map((c) => ({ c, s: sim(c.title, toks) })).sort((a, b) => b.s - a.s).slice(0, 4);
+            let chosen = null;
+            for (const { c } of ranked) {
+              const url = `https://www.amazon.com/dp/${c.asin}`;
+              const phtml = await fetchText(`${url}?language=zh_CN`);
+              const pt = productTitle(phtml) || c.title;
+              const d = parseProduct(phtml);
+              const score = sim(pt, toks);
+              const cur = { url, title: pt, d, score, usable: d.price != null && d.shipsToChina };
+              if (!chosen) chosen = cur;
+              if (cur.usable && (!chosen.usable || score > chosen.score)) chosen = cur;
+              if (chosen.usable && chosen.score >= 0.5) break;
+            }
+            r.url = chosen.url;
+            r.matchedTitle = chosen.title;
+            const d = chosen.d;
+            const score = chosen.score;
             Object.assign(r, d);
-            if (d.price == null) {
+            if (d.price == null && d.total == null) {
               r.status = 'unavailable';
               r.note = d.shipsToChina ? '页面未显示价格（可能无货）' : '无法配送至中国';
             } else {
               r.status = 'ok';
-              r.total = Math.round((d.price + (d.shipping || 0) + (d.importFee || 0)) * 100) / 100;
+              const landed = d.total != null ? d.total : (d.price + (d.shipping || 0) + (d.importFee || 0));
+              r.total = Math.round(landed * 100) / 100;
               r.totalCny = toCny(r.total, d.currency);
               const sym = d.currency === 'CNY' ? '¥' : '$';
-              r.note = `商品 ${sym}${d.price.toFixed(2)}`
-                + (d.shipping != null ? ` + 运费 ${sym}${d.shipping.toFixed(2)}` : '')
-                + (d.importFee != null ? ` + 进口费 ${sym}${d.importFee.toFixed(2)}` : '')
+              r.note = (d.price != null ? `商品 ${sym}${d.price.toFixed(2)}` : '')
+                + (d.shipping != null && d.shipping > 0 ? ` + 运费 ${sym}${d.shipping.toFixed(2)}` : '')
+                + (d.importFee != null && d.importFee > 0 ? ` + 进口费 ${sym}${d.importFee.toFixed(2)}` : '')
+                + (d.total != null ? ` = 总计 ${sym}${d.total.toFixed(2)}` : '')
                 + (d.shipsToChina ? '' : '（无法配送至中国）');
               if (score < 0.2) r.note = `低相似度 ${score.toFixed(2)}：` + r.note;
             }
@@ -213,6 +253,34 @@ async function compareAll() {
   state.status.message = stopFlag ? '已停止' : `对比完成${hasCurl ? '' : '（未检测到 curl，价格为美元换算）'}`;
   stopFlag = false;
   saveState();
+}
+
+async function probeAsin(asin) {
+  const url = `https://www.amazon.com/dp/${String(asin).replace(/[^A-Za-z0-9]/g, '')}`;
+  const phtml = await fetchText(`${url}?language=zh_CN`);
+  const d = parseProduct(phtml);
+  const r = {
+    status: 'ok', query: '', matchedTitle: productTitle(phtml), url,
+    price: d.price, currency: d.currency, shipping: d.shipping, importFee: d.importFee, total: d.total,
+    shipsToChina: d.shipsToChina, inStock: d.inStock, note: '',
+    updatedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+  };
+  if (d.price == null && d.total == null) {
+    r.status = d.shipsToChina ? 'unavailable' : 'ok';
+    r.note = d.shipsToChina ? '页面未显示价格（可能无货）' : '无法配送至中国';
+    r.shipsToChina = d.shipsToChina;
+  } else {
+    const landed = d.total != null ? d.total : (d.price + (d.shipping || 0) + (d.importFee || 0));
+    r.total = Math.round(landed * 100) / 100;
+    r.totalCny = toCny(r.total, d.currency);
+    const sym = d.currency === 'CNY' ? '¥' : '$';
+    r.note = (d.price != null ? `商品 ${sym}${d.price.toFixed(2)}` : '')
+      + (d.shipping != null && d.shipping > 0 ? ` + 运费 ${sym}${d.shipping.toFixed(2)}` : '')
+      + (d.importFee != null && d.importFee > 0 ? ` + 进口费 ${sym}${d.importFee.toFixed(2)}` : '')
+      + (d.total != null ? ` = 总计 ${sym}${d.total.toFixed(2)}` : '')
+      + (d.shipsToChina ? '' : '（无法配送至中国）');
+  }
+  return r;
 }
 
 /* ---------------- 汇总 ---------------- */
@@ -252,6 +320,21 @@ const server = http.createServer(async (req, res) => {
       state.updatedAt = '';
       saveState();
       return send(res, 200, { ok: true, total: state.products.length });
+    }
+    if (req.method === 'GET' && p === '/api/probe') {
+      const asin = url.searchParams.get('asin') || '';
+      if (!/^[A-Za-z0-9]{10}$/.test(asin)) return send(res, 400, { ok: false, error: 'ASIN 需要 10 位' });
+      return send(res, 200, { ok: true, data: await probeAsin(asin) });
+    }
+    if (req.method === 'POST' && p === '/api/pin') {
+      const body = await readBody(req);
+      const item = state.products.find((x) => x.id === String(body.id || ''));
+      const m = String(body.url || body.asin || '').match(/([A-Za-z0-9]{10})/);
+      if (!item) return send(res, 404, { ok: false, error: '商品不存在' });
+      if (!m) return send(res, 400, { ok: false, error: '请提供亚马逊链接或 10 位 ASIN' });
+      item.amazon = await probeAsin(m[1]);
+      saveState();
+      return send(res, 200, { ok: true, amazon: item.amazon });
     }
     if (req.method === 'POST' && p === '/api/compare') {
       if (state.status.running) return send(res, 409, { ok: false, error: '已有任务在运行' });
