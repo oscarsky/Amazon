@@ -86,6 +86,11 @@ function render() {
 }
 
 async function load() {
+  if (window.__DATA__) {
+    state.data = window.__DATA__;
+    render();
+    return;
+  }
   const res = await fetch("/api/products");
   state.data = await res.json();
   render();
@@ -123,13 +128,14 @@ function poll() {
   }, 1200);
 }
 
-function setBusy(b) { ["#btn-taobao", "#btn-amazon", "#btn-all"].forEach((s) => ($(s).disabled = b)); }
+function setBusy(b) { ["#btn-taobao", "#btn-amazon", "#btn-all"].forEach((s) => { const el = $(s); if (el) el.disabled = b; }); }
 
+const on = (sel, evt, fn) => { const el = $(sel); if (el) el.addEventListener(evt, fn); };
 document.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => setFilter(b.dataset.filter)));
 document.querySelectorAll(".kpi").forEach((b) => b.addEventListener("click", () => setFilter(b.dataset.filter)));
-$("#search").addEventListener("input", (e) => { state.q = e.target.value.trim(); render(); });
-$("#btn-taobao").addEventListener("click", () => startRefresh("taobao"));
-$("#btn-amazon").addEventListener("click", () => startRefresh("amazon"));
-$("#btn-all").addEventListener("click", () => startRefresh("all"));
+on("#search", "input", (e) => { state.q = e.target.value.trim(); render(); });
+on("#btn-taobao", "click", () => startRefresh("taobao"));
+on("#btn-amazon", "click", () => startRefresh("amazon"));
+on("#btn-all", "click", () => startRefresh("all"));
 
 load();
