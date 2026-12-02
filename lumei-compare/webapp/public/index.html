@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LUMEI 淘宝 vs 亚马逊 比价看板</title>
+<link rel="stylesheet" href="/style.css" />
+<style>
+.upload{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.file-btn{position:relative;overflow:hidden;display:inline-flex;align-items:center;gap:6px}
+.file-btn input{position:absolute;inset:0;opacity:0;cursor:pointer}
+.hint{font-size:12px;color:#6b7280}
+.toast{position:fixed;right:20px;bottom:20px;background:#111827;color:#fff;padding:10px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.25s;pointer-events:none;z-index:99}
+.toast.on{opacity:1;transform:none}
+.uploaded{font-size:12px;color:#16a34a}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">L</div>
+    <div>
+      <h1>LUMEI 店铺 · 淘宝 vs 亚马逊美国站比价</h1>
+      <p class="sub" id="subline">等待上传商品表格…</p>
+    </div>
+  </div>
+  <div class="actions upload">
+    <span class="file-btn btn">上传淘宝商品表格<input type="file" id="file" accept=".xlsx,.xls,.csv" /></span>
+    <button class="btn primary" id="btn-compare">开始对比亚马逊</button>
+    <button class="btn" id="btn-stop" hidden>停止</button>
+  </div>
+</header>
+
+<section class="kpis">
+  <button class="kpi" data-filter="all"><span class="kpi-label">商品总数</span><strong id="kpi-total">0</strong><em>来自上传表格</em></button>
+  <button class="kpi" data-filter="compared"><span class="kpi-label">已完成比价</span><strong id="kpi-compared">0</strong><em>含运费 + 进口税</em></button>
+  <button class="kpi warn" data-filter="price"><span class="kpi-label">价格异常</span><strong id="kpi-price">0</strong><em>差价 &lt; ¥50 或亚马逊更贵</em></button>
+  <button class="kpi danger" data-filter="ship"><span class="kpi-label">不支持发中国</span><strong id="kpi-ship">0</strong><em>无法配送 / 无货</em></button>
+</section>
+
+<div class="progressbar" id="progressbar"><div id="progressfill"></div><span id="progresstext"></span></div>
+
+<section class="controls">
+  <div class="chips" id="chips">
+    <button class="chip active" data-filter="all">全部</button>
+    <button class="chip" data-filter="price">价格异常</button>
+    <button class="chip" data-filter="ship">不支持发中国</button>
+    <button class="chip" data-filter="pending">未比价</button>
+  </div>
+  <input id="search" class="search" type="search" placeholder="搜索商品名 / 品牌 / 关键词…" autocomplete="off" />
+</section>
+
+<div class="legend">
+  <span><i class="dot ok"></i>正常</span>
+  <span><i class="dot warn"></i>价格异常（差价不足 ¥50 或亚马逊更贵）</span>
+  <span><i class="dot danger"></i>不支持发往中国 / 无货</span>
+  <span class="rate" id="rate">汇率：1 USD ≈ 7.2 CNY</span>
+</div>
+
+<main class="list" id="list"></main>
+<div class="empty" id="empty">先点右上角「上传淘宝商品表格」，选后台导出的 Excel；上传后左侧会立刻更新。</div>
+
+<template id="row-tpl">
+  <article class="row">
+    <div class="cell left">
+      <a class="title taobao-title" target="_blank" rel="noopener"></a>
+      <div class="price-line"><span class="price taobao-price"></span><span class="badge-id"></span></div>
+    </div>
+    <div class="cell mid">
+      <div class="diff"></div>
+      <div class="flags"></div>
+    </div>
+    <div class="cell right">
+      <a class="title amazon-title" target="_blank" rel="noopener"></a>
+      <div class="price-line"><span class="price amazon-total"></span><span class="usd"></span></div>
+      <div class="breakdown"></div>
+      <div class="tags right-tags"></div>
+      <div class="note"></div>
+    </div>
+  </article>
+</template>
+
+<div class="toast" id="toast"></div>
+<script src="/xlsx.full.min.js"></script>
+<script>
+const state = { filter: "all", q: "", data: null, polling: null };
+const $ = (s) => document.querySelector(s);
+const listEl = $("#list"), emptyEl = $("#empty"), tpl = $("#row-tpl");
+
+const cny = (v) => v == null || Number.isNaN(v) ? "—" : "¥" + Number(v).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const usd = (v) => v == null || Number.isNaN(v) ? "" : "$" + Number(v).toFixed(2);
+function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("on"); setTimeout(() => t.classList.remove("on"), 2200); }
+
+function flagsFor(it) {
+  const a = it.amazon || {};
+  const total = a.totalCny;
+  const diff = total != null && it.taobaoPrice != null ? Math.round((it.taobaoPrice - total) * 100) / 100 : null;
+  return { price: diff != null && diff < 50, ship: a.shipsToChina === false || a.status === "unavailable", pending: total == null, diff };
+}
+
+function matches(it) {
+  const f = state.filter, fl = flagsFor(it);
+  if (f === "price" && !fl.price) return false;
+  if (f === "ship" && !fl.ship) return false;
+  if (f === "pending" && !fl.pending) return false;
+  if (f === "compared" && (it.amazon || {}).totalCny == null) return false;
+  if (state.q) {
+    const hay = (it.title || "") + " " + ((it.amazon || {}).matchedTitle || "") + " " + ((it.amazon || {}).query || "");
+    if (!hay.toLowerCase().includes(state.q.toLowerCase())) return false;
+  }
+  return true;
+}
+
+function rowHtml(item) {
+  const node = tpl.content.firstElementChild.cloneNode(true);
+  const amz = item.amazon || {}, fl = flagsFor(item);
+  if (fl.ship) node.classList.add("flag-ship");
+  else if (fl.price) node.classList.add("flag-price");
+  else if (fl.pending) node.classList.add("flag-pending");
+
+  const tt = node.querySelector(".taobao-title");
+  tt.textContent = item.title || "(无标题)"; tt.href = item.url || "#"; tt.title = item.title || "";
+  node.querySelector(".taobao-price").textContent = cny(item.taobaoPrice);
+  node.querySelector(".badge-id").textContent = "ID " + (item.id || "");
+
+  const d = node.querySelector(".diff");
+  if (fl.diff != null) {
+    d.textContent = fl.diff > 0 ? `淘宝贵 ${cny(fl.diff)}` : `淘宝便宜 ${cny(Math.abs(fl.diff))}`;
+    d.classList.add(fl.diff > 0 ? "pos" : "neg");
+  } else { d.textContent = "待比价"; d.classList.add("na"); }
+
+  const fls = node.querySelector(".flags");
+  if (fl.price) { const t = document.createElement("span"); t.className = "tag warn"; t.textContent = "价格异常"; fls.appendChild(t); }
+  if (fl.ship) { const t = document.createElement("span"); t.className = "tag danger"; t.textContent = amz.status === "unavailable" ? "无货" : "不支持发中国"; fls.appendChild(t); }
+
+  const at = node.querySelector(".amazon-title");
+  if (amz.matchedTitle) { at.textContent = amz.matchedTitle; at.href = amz.url || "#"; at.title = amz.matchedTitle; at.classList.add("clamp"); }
+  else {
+    at.textContent = amz.status === "not_found" ? "亚马逊未找到匹配商品" : (amz.status === "error" ? "抓取失败" : "待对比");
+    at.removeAttribute("href"); at.style.color = "var(--muted)"; at.style.fontWeight = "400";
+  }
+  node.querySelector(".amazon-total").textContent = amz.totalCny != null ? cny(amz.totalCny) : "—";
+  node.querySelector(".usd").textContent = amz.total != null ? (amz.currency === "CNY" ? "亚马逊人民币价" : `≈ ${usd(amz.total)}`) : "";
+
+  const bd = [];
+  if (amz.price != null) bd.push(`商品 ${cny(amz.price)}`);
+  if (amz.shipping != null) bd.push(`运费 ${cny(amz.shipping)}`);
+  if (amz.importFee != null) bd.push(`进口费 ${cny(amz.importFee)}`);
+  node.querySelector(".breakdown").textContent = bd.length ? bd.join(" + ") : "";
+
+  const rt = node.querySelector(".right-tags");
+  const add = (cls, txt) => { const t = document.createElement("span"); t.className = "tag " + cls; t.textContent = txt; rt.appendChild(t); };
+  if (amz.status === "ok") { add("ok", "可发中国"); if (amz.inStock === false) add("danger", "无货"); }
+  else if (amz.status === "not_found") add("gray", "未匹配");
+  else if (amz.status === "unavailable") add("danger", "无价格/无货");
+  else if (amz.status === "error") add("gray", "抓取失败");
+  node.querySelector(".note").textContent = amz.note || "";
+  return node;
+}
+
+function render() {
+  const items = (state.data?.products || []).filter(matches);
+  listEl.innerHTML = "";
+  const frag = document.createDocumentFragment();
+  items.forEach((it) => frag.appendChild(rowHtml(it)));
+  listEl.appendChild(frag);
+  emptyEl.hidden = items.length > 0;
+  const s = state.data?.summary || {};
+  $("#kpi-total").textContent = s.total ?? 0;
+  $("#kpi-compared").textContent = s.compared ?? 0;
+  $("#kpi-price").textContent = s.priceAbnormal ?? 0;
+  $("#kpi-ship").textContent = s.notShippable ?? 0;
+  const st = state.data?.status || {};
+  $("#subline").textContent = `商品 ${s.total ?? 0} 个 · ${st.message || "就绪"}${state.data?.updatedAt ? " · 更新于 " + state.data.updatedAt : ""}`;
+}
+
+function setFilter(f) {
+  state.filter = f;
+  document.querySelectorAll(".chip").forEach((b) => b.classList.toggle("active", b.dataset.filter === f));
+  document.querySelectorAll(".kpi").forEach((b) => b.classList.toggle("active", b.dataset.filter === f));
+  render();
+}
+
+async function fetchState() {
+  const res = await fetch("/api/state");
+  state.data = await res.json();
+  render();
+  return state.data;
+}
+
+function setBusy(b) {
+  $("#btn-compare").disabled = b;
+  $("#btn-compare").textContent = b ? "对比中…" : "开始对比亚马逊";
+  $("#btn-stop").hidden = !b;
+}
+
+function startPolling() {
+  if (state.polling) return;
+  setBusy(true);
+  state.polling = setInterval(async () => {
+    const d = await fetchState();
+    const st = d.status || {};
+    const bar = $("#progressbar");
+    bar.classList.add("on");
+    $("#progressfill").style.width = (st.total ? Math.round((st.done / st.total) * 100) : 5) + "%";
+    $("#progresstext").textContent = `${st.message || ""}${st.total ? ` (${st.done}/${st.total})` : ""}`;
+    if (!st.running) {
+      clearInterval(state.polling); state.polling = null; setBusy(false);
+      $("#progresstext").textContent = st.message || "对比完成";
+      $("#progressfill").style.width = "100%";
+      setTimeout(() => bar.classList.remove("on"), 1500);
+    }
+  }, 2000);
+}
+
+/* 解析上传的表格 */
+async function handleFile(file) {
+  try {
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(buf, { type: "array" });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: "" });
+    let hi = rows.findIndex((r) => r.some((c) => String(c).trim() === "商品ID"));
+    if (hi < 0) hi = 1;
+    const head = rows[hi].map((c) => String(c).trim());
+    const iId = head.findIndex((h) => h === "商品ID");
+    const iTitle = head.findIndex((h) => h.includes("标题"));
+    const iPrice = head.findIndex((h) => h === "一口价" || h === "价格");
+    if (iId < 0 || iTitle < 0) { toast("没找到「商品ID / 宝贝标题」列，请用后台导出的原表"); return; }
+    const map = new Map();
+    for (const r of rows.slice(hi + 1)) {
+      const id = String(r[iId] || "").trim();
+      if (!id) continue;
+      if (!map.has(id)) map.set(id, { id, title: String(r[iTitle] || "").trim(), price: parseFloat(String(r[iPrice] || "").replace(/,/g, "")) || null });
+    }
+    const products = [...map.values()];
+    if (!products.length) { toast("表格里没有读到商品"); return; }
+    const res = await fetch("/api/upload", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ products }) });
+    const j = await res.json();
+    toast(`已导入 ${j.total} 个商品`);
+    await fetchState();
+  } catch (e) { toast("解析失败：" + e.message); }
+}
+
+$("#file").addEventListener("change", (e) => { const f = e.target.files[0]; if (f) handleFile(f); e.target.value = ""; });
+$("#btn-compare").addEventListener("click", async () => {
+  const res = await fetch("/api/compare", { method: "POST" });
+  if (!res.ok) { const j = await res.json().catch(() => ({})); toast(j.error || "启动失败"); return; }
+  startPolling();
+});
+$("#btn-stop").addEventListener("click", async () => { await fetch("/api/stop", { method: "POST" }); toast("已请求停止"); });
+document.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => setFilter(b.dataset.filter)));
+document.querySelectorAll(".kpi").forEach((b) => b.addEventListener("click", () => setFilter(b.dataset.filter)));
+$("#search").addEventListener("input", (e) => { state.q = e.target.value.trim(); render(); });
+
+(async () => {
+  const d = await fetchState();
+  if (d.status?.running) startPolling();
+})();
+</script>
+</body>
+</html>
