@@ -80,7 +80,10 @@ function hamming(a, b) { let d = 0; for (let i = 0; i < 64; i++) if (a[i] !== b[
 async function imageHash(url) {
   if (!url || !hasCurl) return null;
   try {
-    const u = String(url).startsWith('//') ? 'https:' + url : String(url);
+    let u = String(url).trim();
+    if (u.startsWith('//')) u = 'https:' + u;
+    if (u.startsWith('http://')) u = 'https://' + u.slice(7);
+    u = u.replace(/\.webp(\?|$)/i, '.jpg$1');
     const buf = await curlBin(u, true, 'https://lulu-lumei.taobao.com/');
     return buf && buf.length && buf.length < 4 * 1024 * 1024 ? dHash(buf) : null;
   } catch (e) { return null; }
@@ -226,7 +229,12 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
   try {
     if (req.method === 'GET' && p === '/api/img') {
-      const u = url.searchParams.get('u') || '';
+      const u0 = url.searchParams.get('u') || '';
+      if (!u0) return send(res, 400, 'bad url', 'text/plain');
+      let u = u0.trim();
+      if (u.startsWith('//')) u = 'https:' + u;
+      if (u.startsWith('http://')) u = 'https://' + u.slice(7);
+      u = u.replace(/\.webp(\?|$)/i, '.jpg$1');
       let host = '';
       try { host = new URL(u).hostname; } catch (e) { return send(res, 400, 'bad url', 'text/plain'); }
       if (!/(^|\.)(alicdn|tbcdn|taobao|taobaocdn)\.com$/.test(host)) return send(res, 403, 'forbidden', 'text/plain');

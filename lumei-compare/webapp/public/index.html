@@ -114,6 +114,23 @@ function matches(it) {
   }
   return true;
 }
+function normImg(u) {
+  let s = String(u || "").trim();
+  if (!s) return "";
+  if (s.startsWith("//")) s = "https:" + s;
+  if (s.startsWith("http://")) s = "https://" + s.slice(7);
+  s = s.replace(/\.webp(\?|$)/i, ".jpg$1");
+  return s;
+}
+function setThumb(el, url) {
+  const src = normImg(url);
+  if (!src) { el.classList.add("ph"); return; }
+  el.src = "/api/img?u=" + encodeURIComponent(src);
+  el.addEventListener("error", () => {
+    if (!el.dataset.retry) { el.dataset.retry = "1"; el.src = src; }
+    else { el.classList.add("ph"); el.removeAttribute("src"); }
+  });
+}
 function rowHtml(item) {
   const node = tpl.content.firstElementChild.cloneNode(true);
   const a = state.results[item.id] || {};
@@ -121,10 +138,7 @@ function rowHtml(item) {
   node.classList.add("b-" + b);
 
   const tb = node.querySelector(".tb-thumb");
-  if (item.img) {
-    tb.src = "/api/img?u=" + encodeURIComponent(item.img);
-    tb.addEventListener("error", () => { tb.classList.add("ph"); tb.removeAttribute("src"); });
-  } else tb.classList.add("ph");
+  setThumb(tb, item.img);
 
   const tt = node.querySelector(".taobao-title");
   tt.textContent = item.title || "(无标题)"; tt.href = item.url || "#"; tt.title = item.title || "";
@@ -138,8 +152,7 @@ function rowHtml(item) {
   else { st.textContent = a.status === "error" ? "失败" : "待检测"; st.className = "state gray"; }
 
   const am = node.querySelector(".amz-thumb");
-  if (a.img) { am.src = a.img; am.addEventListener("error", () => { am.classList.add("ph"); am.removeAttribute("src"); }); }
-  else am.classList.add("ph");
+  if (a.img) setThumb(am, a.img); else am.classList.add("ph");
 
   const at = node.querySelector(".amazon-title");
   if (a.title) { at.textContent = a.title; at.href = a.url || "#"; at.title = a.title; at.classList.add("clamp"); }
@@ -235,8 +248,10 @@ async function runQueue() {
 
 /* ---------- 图片地址解析 ---------- */
 function pickUrl(v) {
-  const m = String(v == null ? "" : v).match(/(https?:\/\/[^\s"']+|\/\/[^\s"']+)/);
-  return m ? m[1] : "";
+  const s = String(v == null ? "" : v);
+  const all = s.match(/(https?:\/\/[^\s"']+|\/\/[^\s"']+)/g) || [];
+  const img = all.find((u) => /alicdn|tbcdn|\.(jpe?g|png|webp)/i.test(u));
+  return img || all[0] || "";
 }
 function cellUrl(ws, r, c) {
   const cell = ws[XLSX.utils.encode_cell({ r, c })];
