@@ -12,7 +12,7 @@
     <div class="logo">L</div>
     <div>
       <h1>LUMEI · 亚马逊是否可发中国 检测</h1>
-      <p class="sub" id="subline">等待上传商品表格…</p>
+      <p class="sub" id="subline">先上传淘宝商品表格</p>
     </div>
   </div>
   <div class="actions">
@@ -25,8 +25,8 @@
 <section class="kpis">
   <button class="kpi" data-filter="all"><span class="kpi-label">商品总数</span><strong id="kpi-total">0</strong><em>来自上传表格</em></button>
   <button class="kpi" data-filter="done"><span class="kpi-label">已检测</span><strong id="kpi-done">0</strong><em>图片+关键词已匹配</em></button>
-  <button class="kpi ok" data-filter="shipOk"><span class="kpi-label">可发中国</span><strong id="kpi-ok">0</strong><em>亚马逊可配送到中国</em></button>
-  <button class="kpi danger" data-filter="noShip"><span class="kpi-label">不支持发中国</span><strong id="kpi-no">0</strong><em>无法配送 / 无货</em></button>
+  <button class="kpi ok" data-filter="shipOk"><span class="kpi-label">可发中国</span><strong id="kpi-ok">0</strong><em>该 SKU 可配送到中国</em></button>
+  <button class="kpi danger" data-filter="noShip"><span class="kpi-label">不支持发中国</span><strong id="kpi-no">0</strong><em>该 SKU 无法配送</em></button>
 </section>
 
 <div class="progressbar" id="progressbar"><div id="progressfill"></div><span id="progresstext"></span></div>
@@ -46,7 +46,7 @@
   <span><i class="dot ok"></i>可发中国</span>
   <span><i class="dot danger"></i>不支持发中国</span>
   <span><i class="dot warn"></i>未匹配（主图不一致）</span>
-  <span>匹配规则：关键词搜索 + 主图 dHash 一致才算通过</span>
+  <span>匹配规则：关键词搜索 → 逐个 SKU 比对主图，一致才判定发货</span>
 </div>
 
 <main class="list" id="list"></main>
@@ -79,21 +79,24 @@
 <div class="toast" id="toast"></div>
 <script src="/xlsx.full.min.js"></script>
 <script>
-const state = { filter: "all", q: "", data: null, polling: null };
+const LS_P = "lumei_products_v1";
+const LS_R = "lumei_results_v1";
+const state = { filter: "all", q: "", products: [], results: {}, running: false, stop: false };
 const $ = (s) => document.querySelector(s);
 const listEl = $("#list"), emptyEl = $("#empty"), tpl = $("#row-tpl");
 const cny = (v) => v == null || Number.isNaN(v) ? "—" : "¥" + Number(v).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 function toast(m) { const t = $("#toast"); t.textContent = m; t.classList.add("on"); setTimeout(() => t.classList.remove("on"), 3200); }
-function upShow(txt, pct, sub) {
-  const box = $("#uploader"); box.hidden = false;
-  $("#up-title").textContent = txt;
-  $("#up-fill").style.width = pct + "%";
-  $("#up-sub").textContent = sub || pct + "%";
-}
+function upShow(txt, pct, sub) { $("#uploader").hidden = false; $("#up-title").textContent = txt; $("#up-fill").style.width = pct + "%"; $("#up-sub").textContent = sub || pct + "%"; }
 function upHide() { setTimeout(() => { $("#uploader").hidden = true; }, 400); }
 
+function save() { try { localStorage.setItem(LS_P, JSON.stringify(state.products)); localStorage.setItem(LS_R, JSON.stringify(state.results)); } catch (e) { /* ignore */ } }
+function load() {
+  try { state.products = JSON.parse(localStorage.getItem(LS_P) || "[]"); } catch (e) { state.products = []; }
+  try { state.results = JSON.parse(localStorage.getItem(LS_R) || "{}"); } catch (e) { state.results = {}; }
+}
+
 function bucket(it) {
-  const a = it.amazon || {};
+  const a = state.results[it.id] || {};
   if (!a.status) return "pending";
   if (a.status === "ship_ok") return "shipOk";
   if (a.status === "no_ship") return "noShip";
@@ -105,26 +108,27 @@ function matches(it) {
   if (["shipOk", "noShip", "unmatched", "pending"].includes(state.filter) && b !== state.filter) return false;
   if (state.filter === "done" && b === "pending") return false;
   if (state.q) {
-    const hay = (it.title || "") + " " + ((it.amazon || {}).title || "");
+    const a = state.results[it.id] || {};
+    const hay = (it.title || "") + " " + (a.title || "");
     if (!hay.toLowerCase().includes(state.q.toLowerCase())) return false;
   }
   return true;
 }
 function rowHtml(item) {
   const node = tpl.content.firstElementChild.cloneNode(true);
-  const a = item.amazon || {};
+  const a = state.results[item.id] || {};
   const b = bucket(item);
   node.classList.add("b-" + b);
 
   const tb = node.querySelector(".tb-thumb");
   if (item.img) {
-    tb.src = item.img;
+    tb.src = "/api/img?u=" + encodeURIComponent(item.img);
     tb.addEventListener("error", () => { tb.classList.add("ph"); tb.removeAttribute("src"); });
   } else tb.classList.add("ph");
 
   const tt = node.querySelector(".taobao-title");
   tt.textContent = item.title || "(无标题)"; tt.href = item.url || "#"; tt.title = item.title || "";
-  node.querySelector(".taobao-price").textContent = cny(item.taobaoPrice);
+  node.querySelector(".taobao-price").textContent = cny(item.price);
   node.querySelector(".badge-id").textContent = "ID " + (item.id || "");
 
   const st = node.querySelector(".state");
@@ -135,7 +139,7 @@ function rowHtml(item) {
 
   const am = node.querySelector(".amz-thumb");
   if (a.img) { am.src = a.img; am.addEventListener("error", () => { am.classList.add("ph"); am.removeAttribute("src"); }); }
-  else { am.classList.add("ph"); }
+  else am.classList.add("ph");
 
   const at = node.querySelector(".amazon-title");
   if (a.title) { at.textContent = a.title; at.href = a.url || "#"; at.title = a.title; at.classList.add("clamp"); }
@@ -143,20 +147,29 @@ function rowHtml(item) {
   node.querySelector(".note").textContent = a.note && a.title ? a.note : "";
   return node;
 }
+function summary() {
+  const ps = state.products, rs = state.results;
+  const done = ps.filter((p) => rs[p.id] && rs[p.id].status && rs[p.id].status !== "error").length;
+  return {
+    total: ps.length, done,
+    shipOk: ps.filter((p) => rs[p.id] && rs[p.id].status === "ship_ok").length,
+    noShip: ps.filter((p) => rs[p.id] && rs[p.id].status === "no_ship").length,
+    unmatched: ps.filter((p) => rs[p.id] && rs[p.id].status === "unmatched").length,
+  };
+}
 function render() {
-  const items = (state.data?.products || []).filter(matches);
+  const items = state.products.filter(matches);
   listEl.innerHTML = "";
   const frag = document.createDocumentFragment();
   items.forEach((it) => frag.appendChild(rowHtml(it)));
   listEl.appendChild(frag);
   emptyEl.hidden = items.length > 0;
-  const s = state.data?.summary || {};
-  $("#kpi-total").textContent = s.total ?? 0;
-  $("#kpi-done").textContent = s.done ?? 0;
-  $("#kpi-ok").textContent = s.shipOk ?? 0;
-  $("#kpi-no").textContent = s.noShip ?? 0;
-  const stt = state.data?.status || {};
-  $("#subline").textContent = `商品 ${s.total ?? 0} 个 · ${stt.message || "就绪"}${state.data?.updatedAt ? " · 更新于 " + state.data.updatedAt : ""}`;
+  const s = summary();
+  $("#kpi-total").textContent = s.total;
+  $("#kpi-done").textContent = s.done;
+  $("#kpi-ok").textContent = s.shipOk;
+  $("#kpi-no").textContent = s.noShip;
+  $("#subline").textContent = `商品 ${s.total} 个 · 已检测 ${s.done} 个${state.products.length ? "" : " · 请上传表格"}`;
 }
 function setFilter(f) {
   state.filter = f;
@@ -164,32 +177,66 @@ function setFilter(f) {
   document.querySelectorAll(".kpi").forEach((b) => b.classList.toggle("active", b.dataset.filter === f));
   render();
 }
-async function fetchState() { const r = await fetch("/api/state"); state.data = await r.json(); render(); return state.data; }
-function setBusy(b) { $("#btn-run").disabled = b; $("#btn-run").textContent = b ? "检测中…" : "开始检测"; $("#btn-stop").hidden = !b; }
-function startPolling() {
-  if (state.polling) return;
-  setBusy(true);
-  state.polling = setInterval(async () => {
-    const d = await fetchState();
-    const st = d.status || {};
-    const bar = $("#progressbar");
-    bar.classList.add("on");
-    $("#progressfill").style.width = (st.total ? Math.round((st.done / st.total) * 100) : 5) + "%";
-    $("#progresstext").textContent = `${st.message || ""}${st.total ? ` (${st.done}/${st.total})` : ""}`;
-    if (!st.running) {
-      clearInterval(state.polling); state.polling = null; setBusy(false);
-      $("#progresstext").textContent = st.message || "检测完成";
-      $("#progressfill").style.width = "100%";
-      setTimeout(() => bar.classList.remove("on"), 1500);
+function setBusy(b) {
+  state.running = b;
+  $("#btn-run").disabled = b;
+  $("#btn-run").textContent = b ? "检测中…" : "开始检测";
+  $("#btn-stop").hidden = !b;
+}
+function progress(done, total, msg) {
+  const bar = $("#progressbar");
+  bar.classList.add("on");
+  $("#progressfill").style.width = (total ? Math.round((done / total) * 100) : 0) + "%";
+  $("#progresstext").textContent = `${msg || "检测中"} (${done}/${total})`;
+}
+
+async function runQueue() {
+  const queue = state.products.filter((p) => {
+    const r = state.results[p.id];
+    return !r || !r.status || r.status === "error";
+  });
+  const total = state.products.length;
+  if (!queue.length) { toast("没有待检测的商品（可先重新上传表格）"); return; }
+  setBusy(true); state.stop = false;
+  let idx = 0, doneCount = state.products.filter((p) => state.results[p.id] && state.results[p.id].status && state.results[p.id].status !== "error").length;
+  let errors = 0;
+  progress(doneCount, total, "检测中");
+
+  async function worker() {
+    while (!state.stop) {
+      const start = idx;
+      idx += 4;
+      const chunk = queue.slice(start, idx);
+      if (!chunk.length) return;
+      try {
+        const res = await fetch("/api/batch", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ items: chunk.map((p) => ({ id: p.id, title: p.title, img: p.img })) }) });
+        const j = await res.json();
+        (j.results || []).forEach((r) => {
+          state.results[r.id] = r;
+          if (r.status === "error") errors += 1; else { errors = 0; doneCount += 1; }
+        });
+        save(); render();
+        progress(doneCount, total, state.stop ? "已停止" : "检测中");
+        if (errors >= 8) { state.stop = true; toast("亚马逊风控，已暂停：10 分钟后再点「开始检测」继续"); }
+      } catch (e) {
+        errors += chunk.length;
+        if (errors >= 8) { state.stop = true; toast("网络异常，已暂停，请稍后继续"); }
+      }
+      await new Promise((z) => setTimeout(z, 150));
     }
-  }, 1500);
+  }
+  await Promise.all([worker(), worker(), worker()]);
+  setBusy(false);
+  const s = summary();
+  $("#progresstext").textContent = state.stop ? "已停止" : "检测完成";
+  setTimeout(() => $("#progressbar").classList.remove("on"), 1500);
+  toast(`本轮结束：可发中国 ${s.shipOk}，不支持 ${s.noShip}，未匹配 ${s.unmatched}`);
 }
 
 /* ---------- 图片地址解析 ---------- */
 function pickUrl(v) {
   const m = String(v == null ? "" : v).match(/(https?:\/\/[^\s"']+|\/\/[^\s"']+)/);
-  if (m) return /\.(jpe?g|png|webp|gif)|alicdn|taobao|tbcdn/i.test(m[1]) ? m[1] : m[1];
-  return "";
+  return m ? m[1] : "";
 }
 function cellUrl(ws, r, c) {
   const cell = ws[XLSX.utils.encode_cell({ r, c })];
@@ -203,7 +250,7 @@ async function handleFile(file) {
     upShow("正在读取文件…", 15, file.name);
     const buf = await file.arrayBuffer();
     upShow("正在解析表格…", 40);
-    await new Promise((z) => setTimeout(z, 50));
+    await new Promise((z) => setTimeout(z, 60));
     const wb = XLSX.read(buf, { type: "array" });
     const ws = wb.Sheets[wb.SheetNames[0]];
     const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: "" });
@@ -218,45 +265,42 @@ async function handleFile(file) {
     if (iId < 0 || iTitle < 0) { upHide(); toast("没找到「商品ID / 标题」列，识别到的列：" + head.join(" | ").slice(0, 120)); return; }
     if (iImg < 0) {
       for (let c = 0; c < head.length; c++) {
-        if (cellUrl(ws, hi + 1, c) && /\.(jpe?g|png|webp)|alicdn|tbcdn/i.test(cellUrl(ws, hi + 1, c))) { iImg = c; break; }
+        const u = cellUrl(ws, hi + 1, c);
+        if (u && /\.(jpe?g|png|webp)|alicdn|tbcdn/i.test(u)) { iImg = c; break; }
       }
     }
-    upShow("正在解析商品（0/" + (rows.length - hi - 1) + "）…", 60);
+    upShow("正在解析商品…", 60);
     const map = new Map();
     for (let ri = hi + 1; ri < rows.length; ri++) {
       const r = rows[ri];
       const id = String(r[iId] || "").trim();
       if (!id || map.has(id)) continue;
       const img = iImg >= 0 ? cellUrl(ws, ri, iImg) : "";
-      map.set(id, { id, title: String(r[iTitle] || "").trim(), price: parseFloat(String(r[iPrice] || "").replace(/,/g, "")) || null, img });
-      if (map.size % 40 === 0) upShow("正在解析商品（" + map.size + "）…", 60 + Math.min(20, Math.round(map.size / 10)));
+      map.set(id, { id, title: String(r[iTitle] || "").trim(), price: parseFloat(String(r[iPrice] || "").replace(/,/g, "")) || null, img, url: `https://item.taobao.com/item.htm?id=${id}` });
+      if (map.size % 40 === 0) upShow("正在解析商品…", 60 + Math.min(25, Math.round(map.size / 8)));
     }
     const products = [...map.values()];
     if (!products.length) { upHide(); toast("表格里没有读到商品"); return; }
+    upShow("正在保存…", 90);
+    state.products = products;
+    state.results = {};
+    save(); render();
     const imgCount = products.filter((p) => p.img).length;
-    upShow("正在上传 " + products.length + " 个商品…", 85);
-    const res = await fetch("/api/upload", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ products }) });
-    const j = await res.json();
-    upShow("完成", 100, `已导入 ${j.total} 个商品 · 主图 ${imgCount} 张`);
+    upShow("完成", 100, `已导入 ${products.length} 个商品 · 主图 ${imgCount} 张`);
     upHide();
     toast(imgCount === 0
-      ? `已导入 ${j.total} 个，但没读到主图。表格列：${head.join(" | ").slice(0, 100)}`
-      : `已导入 ${j.total} 个商品，主图 ${imgCount} 张`);
-    await fetchState();
+      ? `已导入 ${products.length} 个，但没读到主图。表格列：${head.join(" | ").slice(0, 100)}`
+      : `已导入 ${products.length} 个商品，主图 ${imgCount} 张`);
   } catch (e) { upHide(); toast("解析失败：" + e.message); }
 }
 
 $("#file").addEventListener("change", (e) => { const f = e.target.files[0]; if (f) handleFile(f); e.target.value = ""; });
-$("#btn-run").addEventListener("click", async () => {
-  const res = await fetch("/api/detect", { method: "POST" });
-  if (!res.ok) { const j = await res.json().catch(() => ({})); toast(j.error || "启动失败"); return; }
-  startPolling();
-});
-$("#btn-stop").addEventListener("click", async () => { await fetch("/api/stop", { method: "POST" }); toast("已请求停止"); });
+$("#btn-run").addEventListener("click", () => { if (!state.products.length) { toast("请先上传表格"); return; } runQueue(); });
+$("#btn-stop").addEventListener("click", () => { state.stop = true; toast("正在停止…"); });
 document.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => setFilter(b.dataset.filter)));
 document.querySelectorAll(".kpi").forEach((b) => b.addEventListener("click", () => setFilter(b.dataset.filter)));
 $("#search").addEventListener("input", (e) => { state.q = e.target.value.trim(); render(); });
-(async () => { const d = await fetchState(); if (d.status?.running) startPolling(); })();
+load(); render();
 </script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-/* LUMEI 亚马逊发货检测：关键词 + 主图一致性匹配，判断是否可发中国（并发） */
+/* LUMEI 亚马逊发货检测（无状态批处理版）：关键词 + SKU 级主图匹配，判断该 SKU 是否可发中国 */
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -9,25 +9,16 @@ const { PNG } = require('./vendor/pngjs');
 const PORT = process.env.PORT || 8000;
 const ROOT = __dirname;
 const PUB = path.join(ROOT, 'public');
-const STATE_FILE = path.join(process.env.TMPDIR || '/tmp', 'lumei-state.json');
-const CONCURRENCY = 6;
-
-const state = { products: [], status: { running: false, done: 0, total: 0, message: '就绪' }, updatedAt: '' };
-try {
-  const seed = JSON.parse(fs.readFileSync(path.join(ROOT, 'seed.json'), 'utf8'));
-  state.products = (seed.products || []).map((p) => ({ ...p, amazon: null }));
-} catch (e) { /* ignore */ }
-function saveState() { try { fs.writeFileSync(STATE_FILE, JSON.stringify(state)); } catch (e) { /* ignore */ } }
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8' };
 function send(res, code, body, type) {
-  res.writeHead(code, { 'content-type': type || 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.writeHead(code, { 'content-type': type || 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' });
   res.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
 }
 function readBody(req) {
   return new Promise((resolve) => {
     let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 20e6) req.destroy(); });
+    req.on('data', (c) => { data += c; if (data.length > 30e6) req.destroy(); });
     req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch (e) { resolve({}); } });
   });
 }
@@ -39,22 +30,27 @@ const STOP = new Set(['the', 'and', 'for', 'with', 'us', 'usa', 'import', 'impor
 let hasCurl = false;
 try { require('child_process').execFileSync('curl', ['--version'], { stdio: 'ignore' }); hasCurl = true; } catch (e) { hasCurl = false; }
 
-function curlBin(url) {
+function curlBin(url, binary, referer) {
   return new Promise((resolve, reject) => {
-    execFile('curl', ['-sL', '--max-time', '30', '-A', UA, '-H', 'accept-language: zh-CN,zh;q=0.9,en;q=0.8', '-b', COOKIE, url], { maxBuffer: 30 * 1024 * 1024, encoding: 'buffer' }, (err, stdout) => {
+    const args = ['-sL', '--max-time', '30', '-A', UA, '-H', 'accept-language: zh-CN,zh;q=0.9,en;q=0.8', '-b', COOKIE];
+    if (referer) args.push('-e', referer);
+    args.push(url);
+    execFile('curl', args, { maxBuffer: 30 * 1024 * 1024, encoding: 'buffer' }, (err, stdout) => {
       if (err) return reject(err);
       let buf = stdout;
-      try { if (buf && buf[0] === 0x1f && buf[1] === 0x8b) buf = require('zlib').gunzipSync(buf); } catch (e) { /* ignore */ }
-      resolve(Buffer.from(buf).toString('utf8'));
+      if (!binary) {
+        try { if (buf && buf[0] === 0x1f && buf[1] === 0x8b) buf = require('zlib').gunzipSync(buf); } catch (e) { /* ignore */ }
+        resolve(Buffer.from(buf).toString('utf8'));
+      } else resolve(Buffer.from(buf));
     });
   });
 }
 async function fetchText(url, retries = 1) {
   let text = '';
   for (let i = 0; i <= retries; i++) {
-    if (i) await new Promise((z) => setTimeout(z, 6000));
+    if (i) await new Promise((z) => setTimeout(z, 5000));
     try {
-      text = hasCurl ? await curlBin(url) : await (await fetch(url, { headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9', cookie: COOKIE } })).text();
+      text = hasCurl ? await curlBin(url, false) : await (await fetch(url, { headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9', cookie: COOKIE } })).text();
     } catch (e) { text = ''; }
     if (text.length >= 60000) return text;
   }
@@ -81,23 +77,13 @@ function dHash(buf) {
 }
 function hamming(a, b) { let d = 0; for (let i = 0; i < 64; i++) if (a[i] !== b[i]) d++; return d; }
 
-const hashCache = new Map();
 async function imageHash(url) {
   if (!url || !hasCurl) return null;
-  const key = String(url).split('._')[0];
-  if (hashCache.has(key)) return hashCache.get(key);
-  const u = String(url).startsWith('//') ? 'https:' + url : String(url);
-  const file = `/tmp/lumi_${Date.now()}_${Math.random().toString(36).slice(2)}`;
   try {
-    await new Promise((res, rej) => execFile('curl', ['-sL', '--max-time', '15', '-A', UA, '-e', 'https://lulu-lumei.taobao.com/', '-o', file, u], (e) => (e ? rej(e) : res())));
-    const st = fs.statSync(file);
-    if (!st.size || st.size > 4 * 1024 * 1024) { hashCache.set(key, null); return null; }
-    const buf = fs.readFileSync(file);
-    fs.unlink(file, () => {});
-    const h = dHash(buf);
-    hashCache.set(key, h);
-    return h;
-  } catch (e) { hashCache.set(key, null); return null; }
+    const u = String(url).startsWith('//') ? 'https:' + url : String(url);
+    const buf = await curlBin(u, true, 'https://lulu-lumei.taobao.com/');
+    return buf && buf.length && buf.length < 4 * 1024 * 1024 ? dHash(buf) : null;
+  } catch (e) { return null; }
 }
 
 function tokens(title) {
@@ -134,6 +120,19 @@ function parseSearch(html) {
   }
   return cards;
 }
+function parseVariants(html, parentAsin, parentImg) {
+  const map = new Map();
+  if (parentAsin) map.set(parentAsin, parentImg || '');
+  for (const m of html.matchAll(/data-defaultasin="([A-Z0-9]{10})"[\s\S]{0,600}?<img[^>]+src="([^"]+)"/g)) {
+    const asin = m[1];
+    const img = m[2].replace(/\\\//g, '/');
+    if (/m\.media-amazon\.com\/images\/I\//.test(img) && (!map.has(asin) || !map.get(asin))) map.set(asin, img);
+  }
+  for (const m of html.matchAll(/"asin":"([A-Z0-9]{10})","[^"]*highlightedImage":"(https:[^"]+)"/g)) {
+    if (!map.has(m[1])) map.set(m[1], m[2].replace(/\\\//g, '/'));
+  }
+  return [...map.entries()].filter(([, img]) => img).slice(0, 10).map(([asin, img]) => ({ asin, img }));
+}
 function priceOf(html) {
   const m = html.match(/<span class="a-offscreen">\s*(CNY|US\$|\$|￥|¥)\s*([\d,]+(?:\.\d{1,2})?)\s*<\/span>/);
   if (!m) return null;
@@ -144,140 +143,110 @@ function priceOf(html) {
   return Number.isFinite(v) ? Math.round((cny ? v : v * 7.2) * 100) / 100 : null;
 }
 
-const sleep = (ms) => new Promise((z) => setTimeout(z, ms));
-
 async function detect(p) {
   const r = {
-    status: 'unmatched', shipsToChina: null, url: '', title: '', img: '', dist: null, sim: 0,
-    price: null, note: '', query: '', checkedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+    id: p.id, status: 'unmatched', shipsToChina: null, url: '', title: '', img: '', dist: null, sim: 0,
+    price: null, note: '', sku: '', checkedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
   };
   const toks = tokens(p.title);
   if (!toks.length) { r.note = '标题没有可用英文关键词'; return r; }
   const query = toks.join(' ');
-  r.query = query;
   const shtml = await fetchText(`https://www.amazon.com/gp/search?keywords=${encodeURIComponent(query).replace(/%20/g, '+')}&language=zh_CN`);
   if (shtml.length < 60000) { r.status = 'error'; r.note = '亚马逊验证页，稍后重试'; return r; }
   const cards = parseSearch(shtml).slice(0, 4);
   if (!cards.length) { r.status = 'error'; r.note = '搜索页未解析到商品'; return r; }
 
   const tHash = p.img ? await imageHash(p.img) : null;
-  const hashes = tHash ? await Promise.all(cards.map((c) => imageHash(c.img))) : [];
-  const scored = cards.map((c, i) => {
-    const simT = sim(c.title, toks);
-    const dist = tHash && hashes[i] ? hamming(tHash, hashes[i]) : null;
-    return { ...c, simT, dist, key: (dist != null ? (dist <= 10 ? 100 - dist : 0) : 0) + simT * 10 };
-  });
-  scored.sort((a, b) => b.key - a.key);
+  const cardHashes = tHash ? await Promise.all(cards.map((c) => imageHash(c.img))) : [];
+  const ranked = cards.map((c, i) => ({ ...c, simT: sim(c.title, toks), dist: tHash && cardHashes[i] ? hamming(tHash, cardHashes[i]) : null }))
+    .sort((a, b) => {
+      const ad = a.dist == null ? 99 : a.dist, bd = b.dist == null ? 99 : b.dist;
+      return ad !== bd ? ad - bd : b.simT - a.simT;
+    });
 
-  let pick = null;
-  let lowConf = false;
-  if (tHash) {
-    pick = scored.find((x) => x.dist != null && x.dist <= 10) || null;
-    if (!pick) { const weak = scored.find((x) => x.dist != null && x.dist <= 14); if (weak) { pick = weak; lowConf = true; } }
+  const shortlist = ranked.filter((x) => (tHash ? x.dist != null && x.dist <= 14 : x.simT >= 0.5)).slice(0, 2);
+  let best = null;
+  for (const cand of shortlist) {
+    if (best && best.dist <= 2) break;
+    const page = await fetchText(`https://www.amazon.com/dp/${cand.asin}?language=zh_CN`);
+    if (page.length < 60000) continue;
+    const variants = parseVariants(page, cand.asin, cand.img);
+    const vHashes = tHash ? await Promise.all(variants.map((v) => imageHash(v.img))) : [];
+    variants.forEach((v, i) => {
+      const d = tHash && vHashes[i] ? hamming(tHash, vHashes[i]) : null;
+      if (d != null && d <= 10 && (!best || best.dist == null || d < best.dist)) {
+        best = { asin: v.asin, img: v.img, dist: d, page, simT: cand.simT, parent: cand.asin };
+      }
+    });
+    if (!best && !tHash && cand.simT >= 0.6) best = { asin: cand.asin, img: cand.img, dist: null, page, simT: cand.simT, parent: cand.asin };
   }
-  if (!pick && !tHash) {
-    const byText = scored.find((x) => x.simT >= 0.6);
-    if (byText) { pick = byText; lowConf = true; }
-  }
-  if (!pick) {
-    const best = scored[0] || {};
-    r.title = best.title || '';
-    r.img = best.img || '';
-    r.url = best.asin ? `https://www.amazon.com/dp/${best.asin}` : '';
-    r.dist = best.dist == null ? null : best.dist;
-    r.sim = best.simT || 0;
-    r.note = tHash ? `主图不一致（最近差异 ${best.dist == null ? 'n/a' : best.dist}/64），已排除` : '无淘宝主图，关键词相似度也不足';
+
+  if (!best) {
+    const top = ranked[0] || {};
+    r.title = top.title || ''; r.img = top.img || '';
+    r.url = top.asin ? `https://www.amazon.com/dp/${top.asin}` : '';
+    r.dist = top.dist == null ? null : top.dist; r.sim = top.simT || 0;
+    r.note = tHash ? `主图（含 SKU 变体）都不一致，最近差异 ${top.dist == null ? 'n/a' : top.dist}/64` : '无淘宝主图，关键词相似度也不足';
     return r;
   }
 
-  r.url = `https://www.amazon.com/dp/${pick.asin}`;
-  r.title = pick.title;
-  r.img = pick.img;
-  r.dist = pick.dist;
-  r.sim = pick.simT;
-  const phtml = await fetchText(`${r.url}?language=zh_CN`);
-  if (phtml.length < 60000) { r.status = 'error'; r.note = '商品页验证页，稍后重试'; return r; }
-  const ships = !/无法配送|不能配送|does not ship|cannot be shipped|not available for delivery/i.test(phtml);
+  r.url = `https://www.amazon.com/dp/${best.asin}?th=1&psc=1`;
+  r.img = best.img;
+  r.dist = best.dist;
+  r.sim = best.simT;
+  r.sku = best.asin;
+  const vhtml = best.asin === best.parent ? best.page : await fetchText(`https://www.amazon.com/dp/${best.asin}?th=1&psc=1&language=zh_CN`);
+  if (vhtml.length < 60000) { r.status = 'error'; r.note = 'SKU 页验证页，稍后重试'; return r; }
+  const m = vhtml.match(/<span id="productTitle"[^>]*>([\s\S]{0,300}?)<\/span>/);
+  r.title = m ? decode(m[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) : r.title;
+  const ships = !/无法配送|不能配送|does not ship|cannot be shipped|not available for delivery/i.test(vhtml);
   r.shipsToChina = ships;
-  r.price = priceOf(phtml);
+  r.price = priceOf(vhtml);
   r.status = ships ? 'ship_ok' : 'no_ship';
-  r.note = (pick.dist != null ? `主图差异 ${pick.dist}/64 · ` : '') + `关键词相似度 ${Math.round(pick.simT * 100)}%` + (lowConf ? ' · 低置信，建议人工复核' : '');
+  r.note = (best.dist != null ? `SKU 主图差异 ${best.dist}/64 · ` : '') + `关键词相似度 ${Math.round(best.simT * 100)}%` + (best.asin !== best.parent ? ' · 按变体 SKU 判定' : '');
   return r;
 }
 
-let stopFlag = false;
-let paused = false;
-
-async function runAll() {
-  state.status = { running: true, done: 0, total: state.products.length, message: '开始检测…' };
-  saveState();
-  const queue = state.products.filter((p) => !(p.amazon && p.amazon.status && p.amazon.status !== 'error'));
-  const total = state.products.length;
+async function runBatch(items) {
+  const out = [];
   let idx = 0;
-  let blocked = 0;
   async function worker() {
-    while (!stopFlag) {
+    while (idx < items.length) {
       const i = idx++;
-      if (i >= queue.length) return;
-      const p = queue[i];
-      p.amazon = await detect(p);
-      blocked = p.amazon.status === 'error' ? blocked + 1 : 0;
-      state.status.done = state.products.filter((x) => x.amazon && x.amazon.status && x.amazon.status !== 'error').length;
-      state.status.message = `检测中 ${state.status.done}/${total}`;
-      state.updatedAt = p.amazon.checkedAt;
-      saveState();
-      if (blocked >= 5) { paused = true; stopFlag = true; return; }
-      await sleep(200 + Math.random() * 300);
+      try { out.push(await detect(items[i])); } catch (e) { out.push({ id: items[i].id, status: 'error', note: String(e.message || e).slice(0, 80) }); }
+      await new Promise((z) => setTimeout(z, 120));
     }
   }
-  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-  state.status.running = false;
-  state.status.message = paused ? '亚马逊风控，已暂停：10 分钟后点「开始检测」继续补跑' : (stopFlag ? '已停止' : '检测完成');
-  paused = false;
-  stopFlag = false;
-  saveState();
-}
-
-function summary() {
-  const ps = state.products;
-  return {
-    total: ps.length,
-    done: ps.filter((p) => p.amazon && p.amazon.status && p.amazon.status !== 'error').length,
-    shipOk: ps.filter((p) => p.amazon && p.amazon.status === 'ship_ok').length,
-    noShip: ps.filter((p) => p.amazon && p.amazon.status === 'no_ship').length,
-    unmatched: ps.filter((p) => p.amazon && p.amazon.status === 'unmatched').length,
-  };
+  await Promise.all(Array.from({ length: Math.min(3, items.length) }, worker));
+  return out;
 }
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   try {
+    if (req.method === 'GET' && p === '/api/img') {
+      const u = url.searchParams.get('u') || '';
+      let host = '';
+      try { host = new URL(u).hostname; } catch (e) { return send(res, 400, 'bad url', 'text/plain'); }
+      if (!/(^|\.)(alicdn|tbcdn|taobao|taobaocdn)\.com$/.test(host)) return send(res, 403, 'forbidden', 'text/plain');
+      const buf = await curlBin(u, true, 'https://lulu-lumei.taobao.com/');
+      if (!buf || !buf.length) return send(res, 404, 'not found', 'text/plain');
+      const type = buf[0] === 0x89 ? 'image/png' : (buf.toString('latin1', 0, 4) === 'RIFF' ? 'image/webp' : 'image/jpeg');
+      return send(res, 200, buf, type);
+    }
+    if (req.method === 'POST' && p === '/api/batch') {
+      const body = await readBody(req);
+      const items = Array.isArray(body.items) ? body.items.slice(0, 6) : [];
+      if (!items.length) return send(res, 400, { ok: false, error: 'no items' });
+      const results = await runBatch(items);
+      return send(res, 200, { ok: true, results });
+    }
     if (req.method === 'GET' && (p === '/' || p === '/index.html')) return send(res, 200, fs.readFileSync(path.join(PUB, 'index.html')), MIME['.html']);
     if (req.method === 'GET' && p.startsWith('/')) {
       const file = path.join(PUB, path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
       if (file.startsWith(PUB) && fs.existsSync(file) && fs.statSync(file).isFile()) return send(res, 200, fs.readFileSync(file), MIME[path.extname(file)] || 'application/octet-stream');
     }
-    if (req.method === 'GET' && p === '/api/state') return send(res, 200, { products: state.products, status: state.status, summary: summary(), updatedAt: state.updatedAt });
-    if (req.method === 'POST' && p === '/api/upload') {
-      const body = await readBody(req);
-      const list = Array.isArray(body.products) ? body.products : [];
-      state.products = list.map((x) => ({
-        id: String(x.id || ''), title: String(x.title || ''), taobaoPrice: x.price == null ? null : Number(x.price),
-        img: String(x.img || ''), url: `https://item.taobao.com/item.htm?id=${x.id}`, amazon: null,
-      })).filter((x) => x.id);
-      state.status = { running: false, done: 0, total: state.products.length, message: `已导入 ${state.products.length} 个商品` };
-      saveState();
-      return send(res, 200, { ok: true, total: state.products.length });
-    }
-    if (req.method === 'POST' && p === '/api/detect') {
-      if (state.status.running) return send(res, 409, { ok: false, error: '已有任务在运行' });
-      if (!state.products.length) return send(res, 400, { ok: false, error: '请先上传商品表格' });
-      stopFlag = false; paused = false;
-      runAll();
-      return send(res, 200, { ok: true });
-    }
-    if (req.method === 'POST' && p === '/api/stop') { stopFlag = true; return send(res, 200, { ok: true }); }
     return send(res, 404, { ok: false, error: 'not found' });
   } catch (e) { return send(res, 500, { ok: false, error: String(e.message || e) }); }
 });
