@@ -159,7 +159,7 @@ async function detect(p) {
   const cards = parseSearch(shtml).slice(0, 4);
   if (!cards.length) { r.status = 'error'; r.note = '搜索页未解析到商品'; return r; }
 
-  const tHash = p.img ? await imageHash(p.img) : null;
+  const tHash = (p.hash && String(p.hash).length === 64) ? String(p.hash) : (p.img ? await imageHash(p.img) : null);
   const cardHashes = tHash ? await Promise.all(cards.map((c) => imageHash(c.img))) : [];
   const ranked = cards.map((c, i) => ({ ...c, simT: sim(c.title, toks), dist: tHash && cardHashes[i] ? hamming(tHash, cardHashes[i]) : null }))
     .sort((a, b) => {

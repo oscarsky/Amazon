@@ -78,6 +78,7 @@
 
 <div class="toast" id="toast"></div>
 <script src="/xlsx.full.min.js"></script>
+<script src="/fflate.min.js"></script>
 <script>
 const LS_P = "lumei_products_v1";
 const LS_R = "lumei_results_v1";
@@ -138,7 +139,7 @@ function rowHtml(item) {
   node.classList.add("b-" + b);
 
   const tb = node.querySelector(".tb-thumb");
-  setThumb(tb, item.img);
+  if (item.thumb) tb.src = item.thumb; else setThumb(tb, item.img);
 
   const tt = node.querySelector(".taobao-title");
   tt.textContent = item.title || "(无标题)"; tt.href = item.url || "#"; tt.title = item.title || "";
@@ -222,7 +223,7 @@ async function runQueue() {
       const chunk = queue.slice(start, idx);
       if (!chunk.length) return;
       try {
-        const res = await fetch("/api/batch", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ items: chunk.map((p) => ({ id: p.id, title: p.title, img: p.img })) }) });
+        const res = await fetch("/api/batch", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ items: chunk.map((p) => ({ id: p.id, title: p.title, img: p.img, hash: p.hash })) }) });
         const j = await res.json();
         (j.results || []).forEach((r) => {
           state.results[r.id] = r;
@@ -244,6 +245,59 @@ async function runQueue() {
   $("#progresstext").textContent = state.stop ? "已停止" : "检测完成";
   setTimeout(() => $("#progressbar").classList.remove("on"), 1500);
   toast(`本轮结束：可发中国 ${s.shipOk}，不支持 ${s.noShip}，未匹配 ${s.unmatched}`);
+}
+
+/* ---------- 从 xlsx 内嵌图片提取主图（图片列是嵌入图，不是链接） ---------- */
+function extractRowImages(buf) {
+  const out = new Map();
+  if (typeof fflate === "undefined") return out;
+  try {
+    const files = fflate.unzipSync(new Uint8Array(buf));
+    const dec = new TextDecoder();
+    const txt = (p) => (files[p] ? dec.decode(files[p]) : "");
+    const sheet = Object.keys(files).find((p) => /^xl\/worksheets\/sheet\d+\.xml$/.test(p));
+    if (!sheet) return out;
+    const srels = txt(sheet.replace("xl/worksheets/", "xl/worksheets/_rels/") + ".rels");
+    const dm = srels.match(/Target="([^"]*drawing[^"]*)"/);
+    if (!dm) return out;
+    const drawingPath = "xl/" + dm[1].replace(/^\.\.\//, "");
+    const drawing = txt(drawingPath);
+    const drels = txt(drawingPath.replace("xl/drawings/", "xl/drawings/_rels/") + ".rels");
+    const rel = {};
+    for (const m of drels.matchAll(/Id="(rId\d+)"[^>]*Target="([^"]+)"/g)) {
+      rel[m[1]] = "xl/" + m[2].replace(/^\.\.\//, "");
+    }
+    const anchors = drawing.split(/<xdr:(?:twoCellAnchor|oneCellAnchor)/).slice(1);
+    for (const a of anchors) {
+      const row = a.match(/<xdr:row>(\d+)<\/xdr:row>/);
+      const emb = a.match(/r:embed="(rId\d+)"/);
+      if (!row || !emb) continue;
+      const f = rel[emb[1]];
+      if (f && files[f]) out.set(Number(row[1]), files[f]);
+    }
+  } catch (e) { /* ignore */ }
+  return out;
+}
+async function imgMeta(bytes) {
+  try {
+    const blob = new Blob([bytes]);
+    let img;
+    if (window.createImageBitmap) img = await createImageBitmap(blob);
+    else img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(blob); });
+    const c = document.createElement("canvas"); c.width = 64; c.height = 64;
+    c.getContext("2d").drawImage(img, 0, 0, 64, 64);
+    const g = document.createElement("canvas"); g.width = 9; g.height = 8;
+    g.getContext("2d").drawImage(img, 0, 0, 9, 8);
+    const d = g.getContext("2d").getImageData(0, 0, 9, 8).data;
+    let bits = "";
+    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+      const i = (y * 9 + x) * 4, j = i + 4;
+      const a = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      const b = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+      bits += a > b ? "1" : "0";
+    }
+    return { thumb: c.toDataURL("image/jpeg", 0.62), hash: bits };
+  } catch (e) { return null; }
 }
 
 /* ---------- 图片地址解析 ---------- */
@@ -285,14 +339,21 @@ async function handleFile(file) {
       }
     }
     upShow("正在解析商品…", 60);
+    const rowImgs = extractRowImages(buf);
     const map = new Map();
     for (let ri = hi + 1; ri < rows.length; ri++) {
       const r = rows[ri];
       const id = String(r[iId] || "").trim();
       if (!id || map.has(id)) continue;
       const img = iImg >= 0 ? cellUrl(ws, ri, iImg) : "";
-      map.set(id, { id, title: String(r[iTitle] || "").trim(), price: parseFloat(String(r[iPrice] || "").replace(/,/g, "")) || null, img, url: `https://item.taobao.com/item.htm?id=${id}` });
-      if (map.size % 40 === 0) upShow("正在解析商品…", 60 + Math.min(25, Math.round(map.size / 8)));
+      const item = { id, title: String(r[iTitle] || "").trim(), price: parseFloat(String(r[iPrice] || "").replace(/,/g, "")) || null, img, url: `https://item.taobao.com/item.htm?id=${id}`, thumb: "", hash: "" };
+      const bytes = rowImgs.get(ri);
+      if (bytes) {
+        const meta = await imgMeta(bytes);
+        if (meta) { item.thumb = meta.thumb; item.hash = meta.hash; }
+      }
+      map.set(id, item);
+      if (map.size % 10 === 0) upShow(`正在提取主图… ${map.size}`, 60 + Math.min(30, Math.round(map.size / 8)), `${map.size} 个商品，${[...map.values()].filter((x) => x.thumb).length} 张主图`);
     }
     const products = [...map.values()];
     if (!products.length) { upHide(); toast("表格里没有读到商品"); return; }
@@ -300,11 +361,11 @@ async function handleFile(file) {
     state.products = products;
     state.results = {};
     save(); render();
-    const imgCount = products.filter((p) => p.img).length;
+    const imgCount = products.filter((p) => p.thumb || p.img).length;
     upShow("完成", 100, `已导入 ${products.length} 个商品 · 主图 ${imgCount} 张`);
     upHide();
     toast(imgCount === 0
-      ? `已导入 ${products.length} 个，但没读到主图。表格列：${head.join(" | ").slice(0, 100)}`
+      ? `已导入 ${products.length} 个，但没取到主图。表格列：${head.join(" | ").slice(0, 100)}`
       : `已导入 ${products.length} 个商品，主图 ${imgCount} 张`);
   } catch (e) { upHide(); toast("解析失败：" + e.message); }
 }
