@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LUMEI 亚马逊发货检测</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">L</div>
+    <div>
+      <h1>LUMEI · 亚马逊是否可发中国 检测</h1>
+      <p class="sub" id="subline">等待上传商品表格…</p>
+    </div>
+  </div>
+  <div class="actions">
+    <span class="btn file-btn">上传淘宝商品表格<input type="file" id="file" accept=".xlsx,.xls,.csv" /></span>
+    <button class="btn primary" id="btn-run">开始检测</button>
+    <button class="btn" id="btn-stop" hidden>停止</button>
+  </div>
+</header>
+
+<section class="kpis">
+  <button class="kpi" data-filter="all"><span class="kpi-label">商品总数</span><strong id="kpi-total">0</strong><em>来自上传表格</em></button>
+  <button class="kpi" data-filter="done"><span class="kpi-label">已检测</span><strong id="kpi-done">0</strong><em>图片+关键词已匹配</em></button>
+  <button class="kpi ok" data-filter="shipOk"><span class="kpi-label">可发中国</span><strong id="kpi-ok">0</strong><em>亚马逊可配送到中国</em></button>
+  <button class="kpi danger" data-filter="noShip"><span class="kpi-label">不支持发中国</span><strong id="kpi-no">0</strong><em>无法配送 / 无货</em></button>
+</section>
+
+<div class="progressbar" id="progressbar"><div id="progressfill"></div><span id="progresstext"></span></div>
+
+<section class="controls">
+  <div class="chips">
+    <button class="chip active" data-filter="all">全部</button>
+    <button class="chip" data-filter="shipOk">可发中国</button>
+    <button class="chip" data-filter="noShip">不支持</button>
+    <button class="chip" data-filter="unmatched">未匹配</button>
+    <button class="chip" data-filter="pending">未检测</button>
+  </div>
+  <input id="search" class="search" type="search" placeholder="搜索商品名 / 品牌…" autocomplete="off" />
+</section>
+
+<div class="legend">
+  <span><i class="dot ok"></i>可发中国</span>
+  <span><i class="dot danger"></i>不支持发中国</span>
+  <span><i class="dot warn"></i>未匹配（主图不一致）</span>
+  <span>匹配规则：关键词搜索 + 主图 dHash 一致才算通过</span>
+</div>
+
+<main class="list" id="list"></main>
+<div class="empty" id="empty">先点右上角「上传淘宝商品表格」，上传后点「开始检测」。</div>
+
+<template id="row-tpl">
+  <article class="row">
+    <img class="thumb tb-thumb" alt="" loading="lazy" />
+    <div class="cell left">
+      <a class="title taobao-title" target="_blank" rel="noopener"></a>
+      <div class="meta"><span class="taobao-price"></span><span class="badge-id"></span></div>
+    </div>
+    <div class="cell mid"><span class="state"></span></div>
+    <img class="thumb amz-thumb" alt="" loading="lazy" />
+    <div class="cell right">
+      <a class="title amazon-title" target="_blank" rel="noopener"></a>
+      <div class="note"></div>
+    </div>
+  </article>
+</template>
+
+<div class="toast" id="toast"></div>
+<script src="/xlsx.full.min.js"></script>
+<script>
+const state = { filter: "all", q: "", data: null, polling: null };
+const $ = (s) => document.querySelector(s);
+const listEl = $("#list"), emptyEl = $("#empty"), tpl = $("#row-tpl");
+const cny = (v) => v == null || Number.isNaN(v) ? "—" : "¥" + Number(v).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function toast(m) { const t = $("#toast"); t.textContent = m; t.classList.add("on"); setTimeout(() => t.classList.remove("on"), 2200); }
+
+function bucket(it) {
+  const a = it.amazon || {};
+  if (!a.status) return "pending";
+  if (a.status === "ship_ok") return "shipOk";
+  if (a.status === "no_ship") return "noShip";
+  if (a.status === "unmatched") return "unmatched";
+  return "pending";
+}
+function matches(it) {
+  const b = bucket(it);
+  if (state.filter === "shipOk" && b !== "shipOk") return false;
+  if (state.filter === "noShip" && b !== "noShip") return false;
+  if (state.filter === "unmatched" && b !== "unmatched") return false;
+  if (state.filter === "pending" && b !== "pending") return false;
+  if (state.filter === "done" && (b === "pending")) return false;
+  if (state.q) {
+    const hay = (it.title || "") + " " + ((it.amazon || {}).title || "");
+    if (!hay.toLowerCase().includes(state.q.toLowerCase())) return false;
+  }
+  return true;
+}
+function rowHtml(item) {
+  const node = tpl.content.firstElementChild.cloneNode(true);
+  const a = item.amazon || {};
+  const b = bucket(item);
+  node.classList.add("b-" + b);
+
+  const tb = node.querySelector(".tb-thumb");
+  if (item.img) tb.src = item.img; else tb.classList.add("ph");
+
+  const tt = node.querySelector(".taobao-title");
+  tt.textContent = item.title || "(无标题)"; tt.href = item.url || "#"; tt.title = item.title || "";
+  node.querySelector(".taobao-price").textContent = cny(item.taobaoPrice);
+  node.querySelector(".badge-id").textContent = "ID " + (item.id || "");
+
+  const st = node.querySelector(".state");
+  if (b === "shipOk") { st.textContent = "可发中国"; st.className = "state ok"; }
+  else if (b === "noShip") { st.textContent = "不支持"; st.className = "state danger"; }
+  else if (b === "unmatched") { st.textContent = "未匹配"; st.className = "state warn"; }
+  else { st.textContent = a.status === "error" ? "失败" : "待检测"; st.className = "state gray"; }
+
+  const am = node.querySelector(".amz-thumb");
+  if (a.img) am.src = a.img; else { am.classList.add("ph"); am.style.visibility = "hidden"; }
+
+  const at = node.querySelector(".amazon-title");
+  if (a.title) { at.textContent = a.title; at.href = a.url || "#"; at.title = a.title; at.classList.add("clamp"); }
+  else { at.textContent = a.note || "待检测"; at.removeAttribute("href"); at.style.color = "var(--muted)"; at.style.fontWeight = "400"; }
+  node.querySelector(".note").textContent = a.note && a.title ? a.note : "";
+  return node;
+}
+function render() {
+  const items = (state.data?.products || []).filter(matches);
+  listEl.innerHTML = "";
+  const frag = document.createDocumentFragment();
+  items.forEach((it) => frag.appendChild(rowHtml(it)));
+  listEl.appendChild(frag);
+  emptyEl.hidden = items.length > 0;
+  const s = state.data?.summary || {};
+  $("#kpi-total").textContent = s.total ?? 0;
+  $("#kpi-done").textContent = s.done ?? 0;
+  $("#kpi-ok").textContent = s.shipOk ?? 0;
+  $("#kpi-no").textContent = s.noShip ?? 0;
+  const stt = state.data?.status || {};
+  $("#subline").textContent = `商品 ${s.total ?? 0} 个 · ${stt.message || "就绪"}${state.data?.updatedAt ? " · 更新于 " + state.data.updatedAt : ""}`;
+}
+function setFilter(f) {
+  state.filter = f;
+  document.querySelectorAll(".chip").forEach((b) => b.classList.toggle("active", b.dataset.filter === f));
+  document.querySelectorAll(".kpi").forEach((b) => b.classList.toggle("active", b.dataset.filter === f));
+  render();
+}
+async function fetchState() { const r = await fetch("/api/state"); state.data = await r.json(); render(); return state.data; }
+function setBusy(b) { $("#btn-run").disabled = b; $("#btn-run").textContent = b ? "检测中…" : "开始检测"; $("#btn-stop").hidden = !b; }
+function startPolling() {
+  if (state.polling) return;
+  setBusy(true);
+  state.polling = setInterval(async () => {
+    const d = await fetchState();
+    const st = d.status || {};
+    const bar = $("#progressbar");
+    bar.classList.add("on");
+    $("#progressfill").style.width = (st.total ? Math.round((st.done / st.total) * 100) : 5) + "%";
+    $("#progresstext").textContent = `${st.message || ""}${st.total ? ` (${st.done}/${st.total})` : ""}`;
+    if (!st.running) {
+      clearInterval(state.polling); state.polling = null; setBusy(false);
+      $("#progresstext").textContent = st.message || "检测完成";
+      $("#progressfill").style.width = "100%";
+      setTimeout(() => bar.classList.remove("on"), 1500);
+    }
+  }, 1500);
+}
+async function handleFile(file) {
+  try {
+    const wb = XLSX.read(await file.arrayBuffer(), { type: "array" });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: "" });
+    let hi = rows.findIndex((r) => r.some((c) => String(c).trim() === "商品ID"));
+    if (hi < 0) hi = 1;
+    const head = rows[hi].map((c) => String(c).trim());
+    const iId = head.findIndex((h) => h === "商品ID");
+    const iTitle = head.findIndex((h) => h.includes("标题"));
+    const iPrice = head.findIndex((h) => h === "一口价" || h === "价格");
+    const iImg = head.findIndex((h) => h.includes("图片"));
+    if (iId < 0 || iTitle < 0) { toast("没找到「商品ID / 宝贝标题」列"); return; }
+    const map = new Map();
+    for (const r of rows.slice(hi + 1)) {
+      const id = String(r[iId] || "").trim();
+      if (!id || map.has(id)) continue;
+      let img = "";
+      if (iImg >= 0) { const m = String(r[iImg] || "").match(/(https?:\/\/[^\s"']+|\/\/[^\s"']+)/); if (m) img = m[1]; }
+      map.set(id, { id, title: String(r[iTitle] || "").trim(), price: parseFloat(String(r[iPrice] || "").replace(/,/g, "")) || null, img });
+    }
+    const products = [...map.values()];
+    if (!products.length) { toast("表格里没有读到商品"); return; }
+    const res = await fetch("/api/upload", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ products }) });
+    const j = await res.json();
+    toast(`已导入 ${j.total} 个商品${products[0].img ? "（含主图）" : "（未读到主图列）"}`);
+    await fetchState();
+  } catch (e) { toast("解析失败：" + e.message); }
+}
+$("#file").addEventListener("change", (e) => { const f = e.target.files[0]; if (f) handleFile(f); e.target.value = ""; });
+$("#btn-run").addEventListener("click", async () => {
+  const res = await fetch("/api/detect", { method: "POST" });
+  if (!res.ok) { const j = await res.json().catch(() => ({})); toast(j.error || "启动失败"); return; }
+  startPolling();
+});
+$("#btn-stop").addEventListener("click", async () => { await fetch("/api/stop", { method: "POST" }); toast("已请求停止"); });
+document.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => setFilter(b.dataset.filter)));
+document.querySelectorAll(".kpi").forEach((b) => b.addEventListener("click", () => setFilter(b.dataset.filter)));
+$("#search").addEventListener("input", (e) => { state.q = e.target.value.trim(); render(); });
+(async () => { const d = await fetchState(); if (d.status?.running) startPolling(); })();
+</script>
+</body>
+</html>
