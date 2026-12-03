@@ -171,6 +171,24 @@ function priceOf(html) {
 }
 function ships(html) { return !/无法配送|不能配送|does not ship|cannot be shipped|not available for delivery/i.test(html); }
 
+/* 品牌：标题里第一个大写开头的英文词 */
+function extractBrand(title) {
+  for (const t of String(title || '').match(/[A-Za-z][A-Za-z0-9'&.\-]{2,}/g) || []) {
+    const s = t.replace(/[.\-]+$/, '');
+    if (/^[A-Z]/.test(s) && !STOP.has(s.toLowerCase())) return s;
+  }
+  return '';
+}
+/* 商品页图库（主图 + altImages 多角度图） */
+function gallery(html) {
+  const out = new Set();
+  const block = (html.match(/id="altImages"[\s\S]{0,30000}/) || [''])[0];
+  for (const m of block.matchAll(/https:\/\/m\.media-amazon\.com\/images\/I\/[^"'\s]+?\.(?:jpg|png)/g)) out.add(m[0]);
+  const main = (html.match(/id="landingImage"[^>]*?src="([^"]+)"/) || [])[1];
+  if (main) out.add(main.replace(/\\\//g, '/'));
+  return [...out].slice(0, 6);
+}
+
 const sleep = (ms) => new Promise((z) => setTimeout(z, ms));
 
 async function detect(p) {
@@ -180,37 +198,55 @@ async function detect(p) {
   };
   const toks = tokens(p.title);
   if (!toks.length) { r.note = '标题没有可用英文关键词'; return r; }
-  const shtml = await fetchText(`https://www.amazon.com/gp/search?keywords=${encodeURIComponent(toks.join(' ')).replace(/%20/g, '+')}&language=zh_CN`);
-  if (shtml.length < 60000) { r.status = 'error'; r.note = '亚马逊验证页（风控），请稍后重试'; return r; }
-  const cards = parseSearch(shtml).slice(0, 6);
-  if (!cards.length) { r.status = 'error'; r.note = '搜索页未解析到商品'; return r; }
+  const brand = extractBrand(p.title);
+  const queries = [...new Set([
+    [brand, ...toks.slice(0, 3)].filter(Boolean).join(' '),
+    brand,
+    toks.slice(0, 4).join(' '),
+  ].filter(Boolean))].slice(0, 2);
+
+  let cards = [];
+  for (const q of queries) {
+    const shtml = await fetchText(`https://www.amazon.com/gp/search?keywords=${encodeURIComponent(q).replace(/%20/g, '+')}&language=zh_CN`);
+    if (shtml.length < 60000) { r.status = 'error'; r.note = '亚马逊验证页（风控），请稍后重试'; return r; }
+    const got = parseSearch(shtml).slice(0, 10);
+    if (got.length) { cards = got; break; }
+  }
+  if (!cards.length) { r.status = 'error'; r.note = '搜索没有结果'; return r; }
 
   const tHash = (p.hash && String(p.hash).length === 64) ? String(p.hash) : (p.img ? await imageHash(p.img) : null);
-  const cardHashes = tHash ? await Promise.all(cards.map((c) => imageHash(c.img))) : [];
-  const ranked = cards.map((c, i) => ({ ...c, simT: sim(c.title, toks), dist: tHash && cardHashes[i] ? hamming(tHash, cardHashes[i]) : null }))
-    .sort((a, b) => {
-      const ad = a.dist == null ? 99 : a.dist, bd = b.dist == null ? 99 : b.dist;
-      return ad !== bd ? ad - bd : b.simT - a.simT;
-    });
+  const ranked = cards.map((c) => ({
+    ...c,
+    simT: sim(c.title, toks),
+    hasBrand: brand ? new RegExp(brand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(c.title) : false,
+  })).sort((a, b) => (b.hasBrand - a.hasBrand) || (b.simT - a.simT));
 
-  const shortlist = ranked.filter((x) => (tHash ? (x.dist != null && x.dist <= 16) || x.simT >= 0.7 : x.simT >= 0.5)).slice(0, 3);
   let best = null;
-  for (const cand of shortlist) {
-    if (best && best.dist != null && best.dist <= 2) break;
+  for (const cand of ranked.slice(0, 4)) {
+    if (best && best.dist != null && best.dist <= 4) break;
     const page = await fetchText(`https://www.amazon.com/dp/${cand.asin}?th=1&psc=1&language=zh_CN`);
     if (page.length < 60000) continue;
     const variants = parseVariants(page, cand.asin, cand.img);
-    const vHashes = tHash ? await Promise.all(variants.map((v) => imageHash(v.img))) : [];
-    variants.forEach((v, i) => {
-      const d = tHash && vHashes[i] ? hamming(tHash, vHashes[i]) : null;
-      if (d == null || d > 16) return;
-      const lsim = v.label ? sim(v.label, toks) : 0;
-      const key = (d <= 12 ? 200 - d : 100 - d) + lsim * 5;
-      if (!best || key > best.key) best = { asin: v.asin, img: v.img, dist: d, page, simT: cand.simT, parent: cand.asin, label: v.label, key };
-    });
-    if (!tHash && cand.simT >= 0.7) {
-      const key = cand.simT * 100;
-      if (!best || key > best.key) best = { asin: cand.asin, img: cand.img, dist: null, page, simT: cand.simT, parent: cand.asin, label: '', key };
+    const imgs = [...new Set([...variants.map((v) => v.img).filter(Boolean), ...gallery(page)].filter(Boolean))].slice(0, 8);
+    const hashes = tHash ? await Promise.all(imgs.map((u) => imageHash(u))) : [];
+    if (tHash) {
+      imgs.forEach((u, i) => {
+        if (!hashes[i]) return;
+        const d = hamming(tHash, hashes[i]);
+        if (d > 18) return;
+        const lsim = Math.max(...variants.map((v) => (v.label ? sim(v.label, toks) : 0)), 0);
+        const key = (d <= 12 ? 300 - d : 200 - d) + lsim * 5 + (cand.hasBrand ? 10 : 0);
+        if (!best || key > best.key) {
+          const v = variants.find((x) => x.img === u) || variants[0] || {};
+          best = { key, asin: v.asin || cand.asin, img: u, dist: d, page, simT: cand.simT, parent: cand.asin, label: v.label || '', hasBrand: cand.hasBrand };
+        }
+      });
+    }
+    if (cand.hasBrand && cand.simT >= 0.55) {
+      const key = 50 + cand.simT * 20;
+      if (!best || key > (best.key || 0)) {
+        best = { key, asin: cand.asin, img: cand.img, dist: null, page, simT: cand.simT, parent: cand.asin, label: '', hasBrand: true };
+      }
     }
   }
 
@@ -218,8 +254,8 @@ async function detect(p) {
     const top = ranked[0] || {};
     r.title = top.title || ''; r.img = top.img || '';
     r.url = top.asin ? `https://www.amazon.com/dp/${top.asin}` : '';
-    r.dist = top.dist == null ? null : top.dist; r.sim = top.simT || 0;
-    r.note = tHash ? `主图（含 SKU 变体）都不一致，最近差异 ${top.dist == null ? 'n/a' : top.dist}/64` : '无淘宝主图，关键词相似度也不足';
+    r.dist = null; r.sim = top.simT || 0;
+    r.note = brand ? `按品牌「${brand}」搜索后，主图与所有 SKU 都无法对齐` : '未找到匹配商品（标题缺少品牌词）';
     return r;
   }
 
