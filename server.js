@@ -206,22 +206,23 @@ function parseImages($) {
 }
 
 /**
- * 解析视频：优先主图视频（m3u8），没有则取商品页 A+ 内容里的品牌视频（mp4）
+ * 主图视频（m3u8）
  */
-function parseVideo(html) {
+function parseMainVideo(html) {
   const m = html.match(/https:\/\/m\.media-amazon\.com\/images\/S\/[^&"']+\.m3u8/);
-  if (m) {
-    const master = m[0];
-    const stream720 = master.replace('.hls.m3u8', '.hls720.m3u8');
-    return { master, stream720 };
-  }
-  // 品牌视频：A+ 内容的 VSE 轻量播放器 videoUrl
+  if (!m) return null;
+  const master = m[0];
+  return { master, stream720: master.replace('.hls.m3u8', '.hls720.m3u8') };
+}
+
+/**
+ * 详情页品牌介绍视频（A+ 内容里的 VSE 播放器，通常是 mp4）
+ */
+function parseBrandVideo(html) {
   const bm = html.match(/videoUrl\s*:\s*['"](https:[^'"]+?\.mp4[^'"]*)['"]/i);
-  if (bm) {
-    const mp4Url = bm[1].replace(/\\\//g, '/').replace(/\\-/g, '-');
-    return { master: null, stream720: null, mp4Url, brandVideo: true };
-  }
-  return null;
+  if (!bm) return null;
+  const mp4Url = bm[1].replace(/\\\//g, '/').replace(/\\-/g, '-');
+  return { master: null, stream720: null, mp4Url, brandVideo: true };
 }
 
 /**
@@ -814,7 +815,7 @@ function parsePriceDetail($) {
  * 把视频 m3u8 用 ffmpeg 异步转成 mp4，存到 TMP 目录
  * 转为 mp4 后返回本地路径（失败则返回 null）
  */
-function convertVideoToMp4(m3u8Url) {
+function convertVideoToMp4(m3u8Url, maxMs) {
   return new Promise((resolve) => {
     if (!m3u8Url) return resolve(null);
     const outName = `amz_vid_${Date.now()}_${Math.random().toString(36).slice(2)}.mp4`;
@@ -827,7 +828,12 @@ function convertVideoToMp4(m3u8Url) {
       outPath,
     ];
     const proc = spawn(ffmpegPath, args, { stdio: 'ignore' });
-    const timer = setTimeout(() => { try { proc.kill(); } catch(e){} resolve(null); }, 120000);
+    const limit = Number(maxMs) > 0 ? Number(maxMs) : 120000;
+    const timer = setTimeout(() => {
+      try { proc.kill(); } catch(e){}
+      setTimeout(() => { try { fs.unlinkSync(outPath); } catch(e){} }, 500);
+      resolve(null);
+    }, limit);
     proc.on('error', () => { clearTimeout(timer); resolve(null); });
     proc.on('close', (code) => {
       clearTimeout(timer);
@@ -838,6 +844,20 @@ function convertVideoToMp4(m3u8Url) {
         resolve(null);
       }
     });
+  });
+}
+
+/**
+ * 给 Promise 加超时，超时返回 null（不阻塞主流程）
+ */
+function withTimeout(p, ms) {
+  return new Promise((resolve) => {
+    let done = false;
+    const t = setTimeout(() => { if (!done) { done = true; resolve(null); } }, ms);
+    Promise.resolve(p).then(
+      (v) => { if (!done) { done = true; clearTimeout(t); resolve(v); } },
+      () => { if (!done) { done = true; clearTimeout(t); resolve(null); } }
+    );
   });
 }
 
@@ -928,6 +948,8 @@ async function scrape(productUrl) {
   const DEADLINE = Date.now() + 22000; // 平台网关 30s，留 8s 余量
   const html = await fetchAmazon(productUrl);
   const $ = cheerio.load(html);
+  // 英文页用于找 A+ 品牌介绍视频，和后续解析/变体图抓取并行，不额外拖慢
+  const enHtmlPromise = fetchAmazonEnglish(productUrl);
 
   const titleEl = $('#productTitle');
   let title = cleanText(t2s(titleEl.text().trim()));
@@ -940,20 +962,8 @@ async function scrape(productUrl) {
     if (txt && !txt.startsWith('查看')) bullets.push(txt);
   });
 
-  let video = parseVideo(html);
-  // 主图没有视频时，再用英文页找商品页里的品牌视频
-  if (!video && Date.now() < DEADLINE - 7000) {
-    const enHtml = await fetchAmazonEnglish(productUrl);
-    if (enHtml) video = parseVideo(enHtml);
-  }
   const brand = parseBrand($);
   const dimensions = parseDimensions($);
-
-  // 并行启动视频转换（fire-and-forget，不阻塞主采集）
-  let videoPromise = null;
-  if (video && video.stream720) {
-    videoPromise = convertVideoToMp4(video.stream720);
-  }
 
   // 从 colorImages 中获取变体名称 -> 高清图片数组 的映射（名称为英文原文）
   const colorImages = parseColorImages(html);
@@ -1157,11 +1167,31 @@ async function scrape(productUrl) {
   }
   }
 
-  // 等待视频预转换完成（已经在后台并行跑了，几乎无额外延迟）
+  // 视频优先级：详情页品牌介绍视频（A+）> 主图视频
+  let video = parseBrandVideo(html);
+  let mainVideo = parseMainVideo(html);
+  if (!video) {
+    // 中文页没有品牌视频时，等并行的英文页结果（最多 5 秒）
+    const enHtml = await withTimeout(enHtmlPromise, Math.max(1000, Math.min(5000, DEADLINE - Date.now() - 7000)));
+    if (enHtml) {
+      video = parseBrandVideo(enHtml);
+      if (!video && !mainVideo) mainVideo = parseMainVideo(enHtml);
+    }
+  }
+  if (!video) video = mainVideo;
+  let videoPromise = null;
+  let convertMs = 0;
+  if (video && video.stream720) {
+    // 最多等 12 秒转码，且不越过整体截止时间
+    convertMs = Math.max(2000, Math.min(12000, DEADLINE - Date.now() - 2000));
+    if (convertMs >= 3000) videoPromise = convertVideoToMp4(video.stream720, convertMs);
+  }
+
+  // 等待视频预转换完成（超时就不等了，前端仍可点击下载）
   let videoResult = video;
   if (videoPromise) {
     try {
-      const mp4Path = await videoPromise;
+      const mp4Path = await withTimeout(videoPromise, convertMs + 500);
       if (mp4Path && videoResult) {
         // 用文件大小做简短缓存 TTL 7 天（简单 hash），让前端点击时还能直接下载
         videoResult = { ...videoResult, mp4Ready: true, mp4Path: path.basename(mp4Path) };
@@ -2186,7 +2216,7 @@ function renderResult(d){
     vidEl.classList.remove('placeholder');
     if(d.video.mp4Url){
       // 主图无视频：使用商品页 A+ 里的品牌视频
-      vidEl.innerHTML = '<div class="video-thumb"><video src="'+d.video.mp4Url+'" muted playsinline preload="metadata"></video></div><div class="video-info"><div class="vtitle">品牌视频</div><div class="vmeta">主图无视频，已从商品页获取品牌视频</div></div><button class="btn btn-primary" onclick="downloadVideoUrl(\\''+encodeURIComponent(d.video.mp4Url)+'\\', this)">⬇ 下载视频</button>';
+      vidEl.innerHTML = '<div class="video-thumb"><video src="'+d.video.mp4Url+'" muted playsinline preload="metadata"></video></div><div class="video-info"><div class="vtitle">品牌视频</div><div class="vmeta">已获取商品页品牌介绍视频</div></div><button class="btn btn-primary" onclick="downloadVideoUrl(\\''+encodeURIComponent(d.video.mp4Url)+'\\', this)">⬇ 下载视频</button>';
     } else if(d.video.mp4Ready && d.video.mp4Path){
       // 预转换成功 — 直接用后端已转好的 mp4 下载接口
       vidEl.innerHTML = '<div class="video-thumb"><video src="'+d.video.master+'" muted playsinline preload="metadata"></video></div><div class="video-info"><div class="vtitle">主图视频</div><div class="vmeta">已为你转好 MP4，点击下方按钮直接保存</div></div><button class="btn btn-primary" onclick="downloadVideoFile(\\''+encodeURIComponent(d.video.mp4Path)+'\\', this)">⬇ 下载视频 (MP4)</button>';
