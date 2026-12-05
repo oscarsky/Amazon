@@ -2374,6 +2374,8 @@ async function writeBlobToDir(dir, name, blob){
   const w = await fh.createWritable();
   await w.write(blob);
   await w.close();
+  const f = await fh.getFile();
+  if(blob.size && f.size !== blob.size) throw new Error('写入不完整（' + f.size + '/' + blob.size + ' 字节）');
 }
 
 // 通用下载一组图片（抽取 downloadAllImages 逻辑）
@@ -2448,27 +2450,36 @@ async function downloadSelectedImages(){
   await downloadImageList(urls, document.getElementById('dlSelBtn'));
 }
 
-function saveVideoBlob(blob, dir){
-  return (async()=>{
+async function saveVideoBlob(blob, dir){
+  if(dir){
     try{
-      if(dir){ await writeBlobToDir(dir, 'amazon_product_video.mp4', blob); toast('视频已保存到上次的文件夹'); return; }
-    }catch(e){}
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'amazon_product_video.mp4';
-    a.click();
-    setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
-    toast('视频下载完成');
-  })();
+      await writeBlobToDir(dir, 'amazon_product_video.mp4', blob);
+      toast('视频已保存到所选文件夹');
+      return;
+    }catch(e){
+      toast('保存失败: ' + e.message);
+      return;
+    }
+  }
+  // 浏览器不支持文件夹写入时，退回普通下载
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'amazon_product_video.mp4';
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
+  toast('视频下载完成');
 }
 
 async function downloadVideoUrl(urlEnc, btn){
   const url = decodeURIComponent(urlEnc);
   const orig = btn.innerHTML;
+  let dir = null;
+  if(window.showDirectoryPicker){
+    try{ dir = await pickSavedDir(); }
+    catch(e){ if(e.name !== 'AbortError') toast('无法选择文件夹: ' + e.message); return; }
+  }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 保存中...';
-  let dir = null;
-  try{ dir = await getSavedDir(true); }catch(e){}
   try{
     // 优先从 Amazon CDN 直接下载（带宽好、速度快），失败再走后端代理
     let resp = null;
@@ -2484,10 +2495,13 @@ async function downloadVideoUrl(urlEnc, btn){
 
 async function downloadVideoFile(pathEnc, btn){
   const orig = btn.innerHTML;
+  let dir = null;
+  if(window.showDirectoryPicker){
+    try{ dir = await pickSavedDir(); }
+    catch(e){ if(e.name !== 'AbortError') toast('无法选择文件夹: ' + e.message); return; }
+  }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 保存中...';
-  let dir = null;
-  try{ dir = await getSavedDir(true); }catch(e){}
   try{
     const resp = await fetch('/api/video_download?file=' + pathEnc);
     if(!resp.ok){ const j = await resp.json().catch(()=>({})); toast(j.error || '下载失败'); return; }
@@ -2497,10 +2511,13 @@ async function downloadVideoFile(pathEnc, btn){
 }
 
 async function downloadVideo(m3u8, btn){
+  let dir = null;
+  if(window.showDirectoryPicker){
+    try{ dir = await pickSavedDir(); }
+    catch(e){ if(e.name !== 'AbortError') toast('无法选择文件夹: ' + e.message); return; }
+  }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 转换中...';
-  let dir = null;
-  try{ dir = await getSavedDir(true); }catch(e){}
   try{
     const resp = await fetch('/api/video',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:m3u8})});
     if(!resp.ok){ const j=await resp.json().catch(()=>({})); toast(j.error||'下载失败'); btn.disabled=false; btn.textContent='⬇ 下载视频'; return; }
