@@ -713,6 +713,19 @@ async function translateToZh(text) {
  * 解析价格详情：总价（含配送费+进口费）、单价、配送费、进口费
  * 优先取"总计"对应的价格
  */
+/**
+ * 修复 Amazon 把小数拆到 a-price-fraction 导致 .a-offscreen 拼成 CNY18654 的情况
+ */
+function normalizeSplitPrice(v) {
+  if (!v) return v;
+  const s = cleanText(String(v));
+  const m = s.match(/^(CNY|CN¥|¥|\$|USD|EUR|GBP)\s*([\d,]+?)(\d{2})$/);
+  if (!m) return s;
+  if (/[.,]/.test(m[2])) return s; // 已有千分位/小数点，保持原样
+  const sym = (m[1] === '¥' || m[1] === 'CN¥') ? 'CNY' : m[1];
+  return sym + ' ' + m[2] + '.' + m[3];
+}
+
 function parsePriceDetail($) {
   let total = null, unit = null, shipping = null, importFee = null;
 
@@ -759,7 +772,12 @@ function parsePriceDetail($) {
   }
   if (!total) total = unit;
 
-  return { total, unit, shipping, importFee };
+  return {
+    total: normalizeSplitPrice(total),
+    unit: normalizeSplitPrice(unit),
+    shipping: normalizeSplitPrice(shipping),
+    importFee: normalizeSplitPrice(importFee),
+  };
 }
 
 /**
@@ -810,18 +828,20 @@ function parseTwisterDims(html) {
 }
 
 /**
- * 从多个变体维度中挑出需要展示的维度（尺寸类 + 风味类）
- * 顺序：尺寸 → 风味 → 其他（排除颜色/图案/样式等）
+ * 从多个变体维度中挑出需要展示的维度（尺寸类 + 风味类 + 颜色类）
+ * 顺序：尺寸 → 风味 → 颜色
  */
 function pickVariantDimKeys(dims) {
   const keys = Object.keys(dims).filter(k => Array.isArray(dims[k]) && dims[k].length);
   const SIZE = /size|capacity|weight|volume|count|quantity|number/i;
   const FLAVOR = /flavor|flavour|scent|taste|口味|风味/i;
-  const BAD = /color|colour|pattern|style|configuration/i;
+  const COLOR = /color|colour|颜色|色/i;
+  const BAD = /pattern|style|configuration|款式|图案/i;
   const out = [];
   const push = (k) => { if (k && !out.includes(k)) out.push(k); };
   push(keys.find(k => SIZE.test(k) && !BAD.test(k)));
   push(keys.find(k => FLAVOR.test(k) && !BAD.test(k)));
+  push(keys.find(k => COLOR.test(k) && !BAD.test(k)));
   if (!out.length) push(keys.find(k => !BAD.test(k)));
   return out;
 }
