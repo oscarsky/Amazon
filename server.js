@@ -2365,6 +2365,14 @@ async function pickSavedDir(){
   fsIdb('set', h);
   return h;
 }
+// 视频用「保存文件」对话框，可直接存到桌面等位置
+async function pickVideoFile(){
+  return window.showSaveFilePicker({
+    id: 'product-video-save',
+    suggestedName: 'amazon_product_video.mp4',
+    types: [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }],
+  });
+}
 // 优先用上次文件夹，没有才弹选择框（弹框也会定位到上次目录）
 async function acquireDir(){
   return (await getSavedDir(true)) || (await pickSavedDir());
@@ -2450,18 +2458,22 @@ async function downloadSelectedImages(){
   await downloadImageList(urls, document.getElementById('dlSelBtn'));
 }
 
-async function saveVideoBlob(blob, dir){
-  if(dir){
+async function saveVideoBlob(blob, fh){
+  if(fh){
     try{
-      await writeBlobToDir(dir, 'amazon_product_video.mp4', blob);
-      toast('视频已保存到所选文件夹');
+      const w = await fh.createWritable();
+      await w.write(blob);
+      await w.close();
+      const f = await fh.getFile();
+      if(blob.size && f.size !== blob.size) throw new Error('写入不完整（' + f.size + '/' + blob.size + ' 字节）');
+      toast('视频已保存');
       return;
     }catch(e){
       toast('保存失败: ' + e.message);
       return;
     }
   }
-  // 浏览器不支持文件夹写入时，退回普通下载
+  // 浏览器不支持保存对话框时，退回普通下载
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'amazon_product_video.mp4';
@@ -2474,9 +2486,9 @@ async function downloadVideoUrl(urlEnc, btn){
   const url = decodeURIComponent(urlEnc);
   const orig = btn.innerHTML;
   let dir = null;
-  if(window.showDirectoryPicker){
-    try{ dir = await pickSavedDir(); }
-    catch(e){ if(e.name !== 'AbortError') toast('无法选择文件夹: ' + e.message); return; }
+  if(window.showSaveFilePicker){
+    try{ dir = await pickVideoFile(); }
+    catch(e){ if(e.name !== 'AbortError') toast('无法选择保存位置: ' + e.message); return; }
   }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 保存中...';
@@ -2496,9 +2508,9 @@ async function downloadVideoUrl(urlEnc, btn){
 async function downloadVideoFile(pathEnc, btn){
   const orig = btn.innerHTML;
   let dir = null;
-  if(window.showDirectoryPicker){
-    try{ dir = await pickSavedDir(); }
-    catch(e){ if(e.name !== 'AbortError') toast('无法选择文件夹: ' + e.message); return; }
+  if(window.showSaveFilePicker){
+    try{ dir = await pickVideoFile(); }
+    catch(e){ if(e.name !== 'AbortError') toast('无法选择保存位置: ' + e.message); return; }
   }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 保存中...';
@@ -2512,9 +2524,9 @@ async function downloadVideoFile(pathEnc, btn){
 
 async function downloadVideo(m3u8, btn){
   let dir = null;
-  if(window.showDirectoryPicker){
-    try{ dir = await pickSavedDir(); }
-    catch(e){ if(e.name !== 'AbortError') toast('无法选择文件夹: ' + e.message); return; }
+  if(window.showSaveFilePicker){
+    try{ dir = await pickVideoFile(); }
+    catch(e){ if(e.name !== 'AbortError') toast('无法选择保存位置: ' + e.message); return; }
   }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 转换中...';
