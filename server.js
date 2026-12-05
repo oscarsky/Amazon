@@ -206,14 +206,44 @@ function parseImages($) {
 }
 
 /**
- * 解析视频 m3u8
+ * 解析视频：优先主图视频（m3u8），没有则取商品页 A+ 内容里的品牌视频（mp4）
  */
 function parseVideo(html) {
   const m = html.match(/https:\/\/m\.media-amazon\.com\/images\/S\/[^&"']+\.m3u8/);
-  if (!m) return null;
-  const master = m[0];
-  const stream720 = master.replace('.hls.m3u8', '.hls720.m3u8');
-  return { master, stream720 };
+  if (m) {
+    const master = m[0];
+    const stream720 = master.replace('.hls.m3u8', '.hls720.m3u8');
+    return { master, stream720 };
+  }
+  // 品牌视频：A+ 内容的 VSE 轻量播放器 videoUrl
+  const bm = html.match(/videoUrl\s*:\s*['"](https:[^'"]+?\.mp4[^'"]*)['"]/i);
+  if (bm) {
+    const mp4Url = bm[1].replace(/\\\//g, '/').replace(/\\-/g, '-');
+    return { master: null, stream720: null, mp4Url, brandVideo: true };
+  }
+  return null;
+}
+
+/**
+ * 用英文/美国站点再抓一次页面（品牌视频等 A+ 内容在中文配送页可能缺失）
+ */
+async function fetchAmazonEnglish(productUrl) {
+  try {
+    const parsed = new URL(productUrl);
+    parsed.searchParams.set('language', 'en_US');
+    parsed.searchParams.set('currency', 'USD');
+    parsed.searchParams.delete('shipToCountry');
+    const headers = buildHeaders();
+    headers['Referer'] = 'https://www.amazon.com/';
+    const sessionCk = await getAmazonSession();
+    headers['Cookie'] = 'lc-main=en_US; i18n-prefs=USD' + (sessionCk ? '; ' + sessionCk : '');
+    const r = await axios.get(parsed.toString(), {
+      headers, maxRedirects: 5, timeout: 6000, decompress: true, validateStatus: () => true,
+    });
+    const body = typeof r.data === 'string' ? r.data : '';
+    if (r.status === 200 && body.length > 50000 && !body.includes('validateCaptcha')) return body;
+  } catch (e) { /* ignore */ }
+  return '';
 }
 
 /**
@@ -910,7 +940,12 @@ async function scrape(productUrl) {
     if (txt && !txt.startsWith('查看')) bullets.push(txt);
   });
 
-  const video = parseVideo(html);
+  let video = parseVideo(html);
+  // 主图没有视频时，再用英文页找商品页里的品牌视频
+  if (!video && Date.now() < DEADLINE - 7000) {
+    const enHtml = await fetchAmazonEnglish(productUrl);
+    if (enHtml) video = parseVideo(enHtml);
+  }
   const brand = parseBrand($);
   const dimensions = parseDimensions($);
 
@@ -1607,6 +1642,32 @@ app.get('/api/video_download', (req, res) => {
   });
 });
 
+// 品牌视频（A+ 内容里的 mp4）代理下载
+app.get('/api/video_proxy', async (req, res) => {
+  const u = (req.query.url || '').trim();
+  try {
+    const host = new URL(u).hostname.toLowerCase();
+    if (!/(^|\.)media-amazon\.com$/.test(host)) return res.status(400).json({ error: '无效的视频地址' });
+  } catch (e) {
+    return res.status(400).json({ error: '无效的视频地址' });
+  }
+  try {
+    const r = await axios.get(u, {
+      headers: buildHeaders(),
+      responseType: 'stream',
+      timeout: 25000,
+      maxRedirects: 5,
+      validateStatus: () => true,
+    });
+    if (r.status !== 200) return res.status(502).json({ error: '视频获取失败（' + r.status + '）' });
+    res.setHeader('Content-Type', r.headers['content-type'] || 'video/mp4');
+    res.setHeader('Content-Disposition', 'attachment; filename="amazon_product_video.mp4"');
+    r.data.pipe(res);
+  } catch (e) {
+    if (!res.headersSent) res.status(500).json({ error: '视频下载失败: ' + e.message });
+  }
+});
+
 // 视频 m3u8 -> mp4（后备接口，当预转换失败时使用）
 app.post('/api/video', async (req, res) => {
   const m3u8 = (req.body && req.body.url || '').trim();
@@ -2121,9 +2182,12 @@ function renderResult(d){
 
   // 视频
   const vidEl = document.getElementById('fVideo');
-  if(d.video && (d.video.master || d.video.stream720 || d.video.mp4Ready)){
+  if(d.video && (d.video.master || d.video.stream720 || d.video.mp4Ready || d.video.mp4Url)){
     vidEl.classList.remove('placeholder');
-    if(d.video.mp4Ready && d.video.mp4Path){
+    if(d.video.mp4Url){
+      // 主图无视频：使用商品页 A+ 里的品牌视频
+      vidEl.innerHTML = '<div class="video-thumb"><video src="'+d.video.mp4Url+'" muted playsinline preload="metadata"></video></div><div class="video-info"><div class="vtitle">品牌视频</div><div class="vmeta">主图无视频，已从商品页获取品牌视频</div></div><button class="btn btn-primary" onclick="downloadVideoUrl(\\''+encodeURIComponent(d.video.mp4Url)+'\\', this)">⬇ 下载视频</button>';
+    } else if(d.video.mp4Ready && d.video.mp4Path){
       // 预转换成功 — 直接用后端已转好的 mp4 下载接口
       vidEl.innerHTML = '<div class="video-thumb"><video src="'+d.video.master+'" muted playsinline preload="metadata"></video></div><div class="video-info"><div class="vtitle">主图视频</div><div class="vmeta">已为你转好 MP4，点击下方按钮直接保存</div></div><button class="btn btn-primary" onclick="downloadVideoFile(\\''+encodeURIComponent(d.video.mp4Path)+'\\', this)">⬇ 下载视频 (MP4)</button>';
     } else {
@@ -2396,6 +2460,26 @@ function saveVideoBlob(blob, dir){
     setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
     toast('视频下载完成');
   })();
+}
+
+async function downloadVideoUrl(urlEnc, btn){
+  const url = decodeURIComponent(urlEnc);
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> 保存中...';
+  let dir = null;
+  try{ dir = await getSavedDir(true); }catch(e){}
+  try{
+    // 优先从 Amazon CDN 直接下载（带宽好、速度快），失败再走后端代理
+    let resp = null;
+    try{ resp = await fetch(url); }catch(e){ resp = null; }
+    if(!resp || !resp.ok){
+      resp = await fetch('/api/video_proxy?url=' + encodeURIComponent(url));
+    }
+    if(!resp.ok){ const j = await resp.json().catch(()=>({})); toast(j.error || '下载失败'); return; }
+    await saveVideoBlob(await resp.blob(), dir);
+  }catch(e){ toast('下载失败: ' + e.message); }
+  finally{ btn.disabled = false; btn.innerHTML = orig; }
 }
 
 async function downloadVideoFile(pathEnc, btn){
