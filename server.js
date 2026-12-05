@@ -212,7 +212,12 @@ function parseMainVideo(html) {
   const m = html.match(/https:\/\/m\.media-amazon\.com\/images\/S\/[^&"']+\.m3u8/);
   if (!m) return null;
   const master = m[0];
-  return { master, stream720: master.replace('.hls.m3u8', '.hls720.m3u8') };
+  return {
+    master,
+    stream720: master.replace('.hls.m3u8', '.hls720.m3u8'),
+    // 480p 体积约为 720p 的 1/2，服务端转码更快，避免超时
+    convert480: master.replace('.hls.m3u8', '.hls480.m3u8'),
+  };
 }
 
 /**
@@ -945,7 +950,7 @@ async function fetchVariantMainImages(asins, capMs) {
  * 主采集流程
  */
 async function scrape(productUrl) {
-  const DEADLINE = Date.now() + 22000; // 平台网关 30s，留 8s 余量
+  const DEADLINE = Date.now() + 26000; // 平台网关 30s，留 4s 余量
   const html = await fetchAmazon(productUrl);
   const $ = cheerio.load(html);
   // 英文页用于找 A+ 品牌介绍视频，和后续解析/变体图抓取并行，不额外拖慢
@@ -964,6 +969,31 @@ async function scrape(productUrl) {
 
   const brand = parseBrand($);
   const dimensions = parseDimensions($);
+
+  // 视频优先级：详情页品牌介绍视频（A+）> 主图视频
+  let video = parseBrandVideo(html);
+  let mainVideo = parseMainVideo(html);
+  // 主图视频先开始转码，与英文页抓取、变体图抓取并行，最大化转码时间
+  let videoPromise = null;
+  let convertMs = 0;
+  if (!video && mainVideo && mainVideo.stream720) {
+    convertMs = Math.max(2000, Math.min(22000, DEADLINE - Date.now() - 2500));
+    if (convertMs >= 3000) videoPromise = convertVideoToMp4(mainVideo.convert480 || mainVideo.stream720, convertMs);
+  }
+  if (!video) {
+    // 中文页没有品牌视频时，等并行抓取的英文页结果（最多 8 秒）
+    const enHtml = await withTimeout(enHtmlPromise, Math.max(1000, Math.min(8000, DEADLINE - Date.now() - 7000)));
+    if (enHtml) {
+      const brandFromEn = parseBrandVideo(enHtml);
+      if (brandFromEn) video = brandFromEn; // 品牌视频优先
+      else if (!mainVideo) mainVideo = parseMainVideo(enHtml);
+    }
+  }
+  if (!video) video = mainVideo;
+  if (video && video.stream720 && !videoPromise) {
+    convertMs = Math.max(2000, Math.min(22000, DEADLINE - Date.now() - 2000));
+    if (convertMs >= 3000) videoPromise = convertVideoToMp4(video.convert480 || video.stream720, convertMs);
+  }
 
   // 从 colorImages 中获取变体名称 -> 高清图片数组 的映射（名称为英文原文）
   const colorImages = parseColorImages(html);
@@ -1167,39 +1197,22 @@ async function scrape(productUrl) {
   }
   }
 
-  // 视频优先级：详情页品牌介绍视频（A+）> 主图视频
-  let video = parseBrandVideo(html);
-  let mainVideo = parseMainVideo(html);
-  if (!video) {
-    // 中文页没有品牌视频时，等并行的英文页结果（最多 5 秒）
-    const enHtml = await withTimeout(enHtmlPromise, Math.max(1000, Math.min(5000, DEADLINE - Date.now() - 7000)));
-    if (enHtml) {
-      video = parseBrandVideo(enHtml);
-      if (!video && !mainVideo) mainVideo = parseMainVideo(enHtml);
-    }
-  }
-  if (!video) video = mainVideo;
-  let videoPromise = null;
-  let convertMs = 0;
-  if (video && video.stream720) {
-    // 最多等 12 秒转码，且不越过整体截止时间
-    convertMs = Math.max(2000, Math.min(12000, DEADLINE - Date.now() - 2000));
-    if (convertMs >= 3000) videoPromise = convertVideoToMp4(video.stream720, convertMs);
-  }
-
-  // 等待视频预转换完成（超时就不等了，前端仍可点击下载）
+  // 视频已在上方提前开始转码；转不了就不要视频
   let videoResult = video;
-  if (videoPromise) {
-    try {
-      const mp4Path = await withTimeout(videoPromise, convertMs + 500);
-      if (mp4Path && videoResult) {
-        // 用文件大小做简短缓存 TTL 7 天（简单 hash），让前端点击时还能直接下载
-        videoResult = { ...videoResult, mp4Ready: true, mp4Path: path.basename(mp4Path) };
-      } else if (videoResult) {
-        videoResult = { ...videoResult, mp4Ready: false };
+  if (video && video.stream720) {
+    if (!videoPromise) {
+      videoResult = null;
+    } else {
+      try {
+        const mp4Path = await videoPromise; // convertVideoToMp4 内部有超时，必定在截止前返回
+        if (mp4Path) {
+          videoResult = { ...video, mp4Ready: true, mp4Path: path.basename(mp4Path) };
+        } else {
+          videoResult = null;
+        }
+      } catch (e) {
+        videoResult = null;
       }
-    } catch (e) {
-      if (videoResult) videoResult = { ...videoResult, mp4Ready: false };
     }
   }
 
@@ -2425,7 +2438,8 @@ async function downloadImageList(urls, btn){
   if(window.showDirectoryPicker && window.indexedDB){
     let dirHandle = null;
     try{
-      dirHandle = await acquireDir();
+      // 每次都弹文件夹选择框（默认定位到上次用的文件夹）
+      dirHandle = await pickSavedDir();
     }catch(e){
       if(e.name === 'AbortError'){ btn.disabled=false; btn.innerHTML=origText; return; }
     }
