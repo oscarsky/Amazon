@@ -224,10 +224,19 @@ function parseMainVideo(html) {
  * 详情页品牌介绍视频（A+ 内容里的 VSE 播放器，通常是 mp4）
  */
 function parseBrandVideo(html) {
+  // A+ 品牌介绍视频（VSE 播放器）
   const bm = html.match(/videoUrl\s*:\s*['"](https:[^'"]+?\.mp4[^'"]*)['"]/i);
-  if (!bm) return null;
-  const mp4Url = bm[1].replace(/\\\//g, '/').replace(/\\-/g, '-');
-  return { master: null, stream720: null, mp4Url, brandVideo: true };
+  if (bm) {
+    const mp4Url = bm[1].replace(/\\\//g, '/').replace(/\\-/g, '-');
+    return { master: null, stream720: null, mp4Url, brandVideo: true };
+  }
+  // 商品页视频的直链 MP4（Amazon 已转好的文件，取页面第一个视频）
+  const dm = html.match(/https:\/\/m\.media-amazon\.com\/images\/S\/vse-vms-transcoding-artifact-[^"'\\\s]+?\/default\.jobtemplate\.mp4[^"'\\\s]*/);
+  if (dm) {
+    const mp4Url = dm[0].replace(/\\\//g, '/').replace(/\\-/g, '-');
+    return { master: null, stream720: null, mp4Url, brandVideo: true };
+  }
+  return null;
 }
 
 /**
@@ -2229,7 +2238,7 @@ function renderResult(d){
     vidEl.classList.remove('placeholder');
     if(d.video.mp4Url){
       // 主图无视频：使用商品页 A+ 里的品牌视频
-      vidEl.innerHTML = '<div class="video-thumb"><video src="'+d.video.mp4Url+'" muted playsinline preload="metadata"></video></div><div class="video-info"><div class="vtitle">品牌视频</div><div class="vmeta">已获取商品页品牌介绍视频</div></div><button class="btn btn-primary" onclick="downloadVideoUrl(\\''+encodeURIComponent(d.video.mp4Url)+'\\', this)">⬇ 下载视频</button>';
+      vidEl.innerHTML = '<div class="video-thumb"><video src="'+d.video.mp4Url+'" muted playsinline preload="metadata"></video></div><div class="video-info"><div class="vtitle">商品视频</div><div class="vmeta">来自商品页的视频</div></div><button class="btn btn-primary" onclick="downloadVideoUrl(\\''+encodeURIComponent(d.video.mp4Url)+'\\', this)">⬇ 下载视频</button>';
     } else if(d.video.mp4Ready && d.video.mp4Path){
       // 预转换成功 — 直接用后端已转好的 mp4 下载接口
       vidEl.innerHTML = '<div class="video-thumb"><video src="'+d.video.master+'" muted playsinline preload="metadata"></video></div><div class="video-info"><div class="vtitle">主图视频</div><div class="vmeta">已为你转好 MP4，点击下方按钮直接保存</div></div><button class="btn btn-primary" onclick="downloadVideoFile(\\''+encodeURIComponent(d.video.mp4Path)+'\\', this)">⬇ 下载视频 (MP4)</button>';
