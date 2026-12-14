@@ -1066,9 +1066,11 @@ async function scrape(productUrl) {
     const seenNames = new Set();
     const list = [];
     for (const k of dimKeys) {
+      // 口味维度：即使当前规格下显示 UNAVAILABLE，其它规格仍可购买，需要保留
+      const flavorDim = /flavor|flavour|scent|taste|口味|风味/i.test(k);
       for (const v of (twisterDims[k] || [])) {
         if (!v || !v.dimensionValueDisplayText) continue;
-        if (v.dimensionValueState === 'UNAVAILABLE') continue;
+        if (v.dimensionValueState === 'UNAVAILABLE' && !flavorDim) continue;
         const name = cleanText(v.dimensionValueDisplayText);
         if (!name || seenNames.has(name)) continue;
         seenNames.add(name);
