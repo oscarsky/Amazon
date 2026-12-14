@@ -2413,7 +2413,20 @@ async function getSavedDir(askIfNeeded){
   }catch(e){ return null; }
 }
 async function pickSavedDir(){
-  const h = await window.showDirectoryPicker({ id: 'product-save-dir', mode: 'readwrite' });
+  const opts = { id: 'product-save-dir', mode: 'readwrite' };
+  // 用上次保存的文件夹作为打开位置，保证每次都定位到上次的目录
+  try{
+    const last = await fsIdb('get');
+    if(last) opts.startIn = last;
+  }catch(e){}
+  let h;
+  try{
+    h = await window.showDirectoryPicker(opts);
+  }catch(e){
+    if(e && e.name === 'AbortError') throw e;
+    delete opts.startIn;
+    h = await window.showDirectoryPicker(opts);
+  }
   fsIdb('set', h);
   return h;
 }
