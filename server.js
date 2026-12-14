@@ -66,24 +66,32 @@ function cleanText(text) {
 
 // 复用亚马逊会话 cookie（session-id 等）。裸语言 cookie 没有会话容易被判异常。
 let amazonSession = { ck: '', at: 0 };
-async function getAmazonSession() {
-  if (amazonSession.ck && Date.now() - amazonSession.at < 5 * 60 * 1000) return amazonSession.ck;
-  try {
-    // /gp/cart/view.html 是轻量端点，会下发 session-id / i18n-prefs / lc-main
-    const r = await axios.get('https://www.amazon.com/gp/cart/view.html', {
-      headers: buildHeaders(),
-      timeout: 6000,
-      decompress: true,
-    });
-    const ck = (r.headers['set-cookie'] || [])
-      .map(c => c.split(';')[0])
-      .filter(p => !/^(lc-main|i18n-prefs)=/i.test(p))
-      .join('; ');
-    if (ck) amazonSession = { ck, at: Date.now() };
-    return ck;
-  } catch (e) {
-    return '';
+async function getAmazonSession(force) {
+  if (!force && amazonSession.ck && Date.now() - amazonSession.at < 5 * 60 * 1000) return amazonSession.ck;
+  // 亚马逊无 session-id 的裸 cookie 基本必被拦，先用轻量页面拿会话
+  const endpoints = [
+    'https://www.amazon.com/gp/cart/view.html',
+    'https://www.amazon.com/-/zh/',
+  ];
+  for (const ep of endpoints) {
+    try {
+      const r = await axios.get(ep, {
+        headers: buildHeaders(),
+        timeout: 7000,
+        decompress: true,
+        validateStatus: () => true,
+      });
+      const ck = (r.headers['set-cookie'] || [])
+        .map(c => c.split(';')[0])
+        .filter(p => !/^(lc-main|i18n-prefs)=/i.test(p))
+        .join('; ');
+      if (ck) {
+        amazonSession = { ck, at: Date.now() };
+        return ck;
+      }
+    } catch (e) { /* 换下一个端点 */ }
   }
+  return '';
 }
 
 /**
@@ -114,8 +122,12 @@ async function fetchAmazon(productUrl) {
         if (sessionCk === null) sessionCk = await getAmazonSession();
         headers['Cookie'] = sessionCk ? LOCALE_COOKIE + '; ' + sessionCk : LOCALE_COOKIE;
       } else if (attempt === 1) {
+        // 刷新会话再试一次
+        sessionCk = await getAmazonSession(true);
+        headers['Cookie'] = sessionCk ? LOCALE_COOKIE + '; ' + sessionCk : LOCALE_COOKIE;
+      } else {
         headers['Cookie'] = LOCALE_COOKIE;
-      } // attempt 2: 不带 cookie
+      }
 
       const r = await axios.get(cleanUrl, {
         headers,
@@ -989,20 +1001,6 @@ async function scrape(productUrl) {
     convertMs = Math.max(2000, Math.min(22000, DEADLINE - Date.now() - 2500));
     if (convertMs >= 3000) videoPromise = convertVideoToMp4(mainVideo.convert480 || mainVideo.stream720, convertMs);
   }
-  if (!video) {
-    // 中文页没有品牌视频时，等并行抓取的英文页结果（最多 8 秒）
-    const enHtml = await withTimeout(enHtmlPromise, Math.max(1000, Math.min(8000, DEADLINE - Date.now() - 7000)));
-    if (enHtml) {
-      const brandFromEn = parseBrandVideo(enHtml);
-      if (brandFromEn) video = brandFromEn; // 品牌视频优先
-      else if (!mainVideo) mainVideo = parseMainVideo(enHtml);
-    }
-  }
-  if (!video) video = mainVideo;
-  if (video && video.stream720 && !videoPromise) {
-    convertMs = Math.max(2000, Math.min(22000, DEADLINE - Date.now() - 2000));
-    if (convertMs >= 3000) videoPromise = convertVideoToMp4(video.convert480 || video.stream720, convertMs);
-  }
 
   // 从 colorImages 中获取变体名称 -> 高清图片数组 的映射（名称为英文原文）
   const colorImages = parseColorImages(html);
@@ -1206,7 +1204,22 @@ async function scrape(productUrl) {
   }
   }
 
-  // 视频已在上方提前开始转码；转不了就不要视频
+  // 变体抓取期间英文页已并行完成，这里再决定（品牌视频优先）
+  if (!video) {
+    const enHtml = await withTimeout(enHtmlPromise, Math.max(800, Math.min(3000, DEADLINE - Date.now() - 5000)));
+    if (enHtml) {
+      const brandFromEn = parseBrandVideo(enHtml);
+      if (brandFromEn) video = brandFromEn;
+      else if (!mainVideo) mainVideo = parseMainVideo(enHtml);
+    }
+  }
+  if (!video) video = mainVideo;
+  if (video && video.stream720 && !videoPromise) {
+    convertMs = Math.max(2000, Math.min(22000, DEADLINE - Date.now() - 2000));
+    if (convertMs >= 3000) videoPromise = convertVideoToMp4(video.convert480 || video.stream720, convertMs);
+  }
+
+  // 视频已提前开始转码；转不了就不要视频
   let videoResult = video;
   if (video && video.stream720) {
     if (!videoPromise) {
