@@ -717,7 +717,7 @@ async function translateChunk(chunk) {
   try {
     const r = await axios.get('https://api.mymemory.translated.net/get', {
       params: { q: chunk, langpair: 'en|zh-CN' },
-      timeout: 6000,
+      timeout: 4000,
     });
     const t = r.data && r.data.responseData && r.data.responseData.translatedText;
     if (t && !/MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID/i.test(t)) return t;
@@ -730,7 +730,7 @@ async function translateToZh(text) {
   const s = String(text);
   if (/[\u4e00-\u9fa5]/.test(s)) return text;
 
-  // MyMemory 单次约 500 字符上限，按句子/空格切块
+  // MyMemory（国内可访问），按句子/空格切块
   const parts = [];
   let rest = s;
   while (rest.length > 450) {
@@ -756,7 +756,7 @@ async function translateToZh(text) {
   try {
     const r = await axios.get('https://translate.googleapis.com/translate_a/single', {
       params: { client: 'gtx', sl: 'auto', tl: 'zh-CN', dt: 't', q: s.slice(0, 4500) },
-      timeout: 5000,
+      timeout: 4000,
     });
     if (Array.isArray(r.data) && Array.isArray(r.data[0])) {
       const o = r.data[0].map(x => (x && x[0]) || '').join('');
@@ -990,6 +990,15 @@ async function scrape(productUrl) {
 
   const brand = parseBrand($);
   const dimensions = parseDimensions($);
+
+  // 英文页：尽早开始翻译（与变体图、视频并行），避免最后时间不够
+  const translatePromise = (title && !/[\u4e00-\u9fa5]/.test(title))
+    ? (async () => {
+        const zhTitle = await translateToZh(title);
+        const zhBullets = await Promise.all(bullets.map(b => translateToZh(b)));
+        return { zhTitle, zhBullets };
+      })()
+    : null;
 
   // 视频优先级：详情页品牌介绍视频（A+）> 主图视频
   let video = parseBrandVideo(html);
@@ -1238,19 +1247,14 @@ async function scrape(productUrl) {
     }
   }
 
-  // 亚马逊未提供中文翻译（返回英文页）时，自行翻译标题与五点描述
+  // 英文页翻译：标题与五点描述（已提前并行开始）
   let translated = false;
-  if (title && !/[\u4e00-\u9fa5]/.test(title)) {
+  if (translatePromise) {
     try {
-      const job = (async () => {
-        const zhTitle = await translateToZh(title);
-        const zhBullets = await Promise.all(bullets.map(b => translateToZh(b)));
-        return { zhTitle, zhBullets };
-      })();
-      const res = await Promise.race([job, new Promise(r => setTimeout(() => r(null), Math.max(1500, Math.min(4000, DEADLINE - Date.now() - 1500))))]);
+      const res = await withTimeout(translatePromise, Math.max(1500, Math.min(6000, DEADLINE - Date.now() - 1000)));
       if (res && res.zhTitle && /[\u4e00-\u9fa5]/.test(res.zhTitle)) {
         title = res.zhTitle;
-        bullets = res.zhBullets;
+        if (Array.isArray(res.zhBullets) && res.zhBullets.length) bullets = res.zhBullets;
         translated = true;
       }
     } catch (e) { /* ignore */ }
