@@ -314,9 +314,20 @@ function ozToKg(text) {
     const s = v.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
     return s + ' kg';
   };
+  const fmtL = (v) => {
+    const s = v.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+    return s + ' L';
+  };
   return String(text)
+    // 液量盎司是体积，换算成升（英文/中文写法分别处理，\b 对中文无效）
+    .replace(/(\d+(?:\.\d+)?)\s*(?:fluid\s*ounces?|fl\.?\s*oz)\b/gi, (m, n) => fmtL(parseFloat(n) * 0.0295735))
+    .replace(/(\d+(?:\.\d+)?)\s*液量盎司/g, (m, n) => fmtL(parseFloat(n) * 0.0295735))
     .replace(/(\d+(?:\.\d+)?)\s*(?:ounces?|oz)\b/gi, (m, n) => fmt(parseFloat(n) * 0.0283495))
+    .replace(/(\d+(?:\.\d+)?)\s*盎司/g, (m, n) => fmt(parseFloat(n) * 0.0283495))
     .replace(/(\d+(?:\.\d+)?)\s*(?:pounds?|lbs?)\b/gi, (m, n) => fmt(parseFloat(n) * 0.45359237))
+    .replace(/(\d+(?:\.\d+)?)\s*磅/g, (m, n) => fmt(parseFloat(n) * 0.45359237))
+    // 已是公制重量，统一写成 kg
+    .replace(/(\d+(?:\.\d+)?)\s*(?:公斤|千克|kg)/gi, (m, n) => fmt(parseFloat(n)))
     .replace(/(\d+(?:\.\d+)?)\s*(?:克|grams?\b|g\b)/gi, (m, n) => fmt(parseFloat(n) / 1000));
 }
 
@@ -326,12 +337,19 @@ function ozToKg(text) {
 function parseSizeWeightSpecs($) {
   const out = [];
   const seen = new Set();
-  const LABEL = /^(item weight|product dimensions|package dimensions|商品重量|物品重量|产品重量|商品尺寸|包装尺寸|净含量|容量|尺寸|重量|单件重量)$/i;
+  const LABEL = /^(item weight|product dimensions|package dimensions|unit count|liquid volume|number of items|net content|volume|商品重量|物品重量|产品重量|商品尺寸|包装尺寸|净含量|容量|尺寸|重量|单件重量|单位数量|单位计数|液体容量|液体体积|商品数量)$/i;
   const normalize = (l) => {
     const s = String(l).trim();
     if (/item weight/i.test(s)) return '商品重量';
     if (/product dimensions/i.test(s)) return '商品尺寸';
     if (/package dimensions/i.test(s)) return '包装尺寸';
+    if (/unit count/i.test(s)) return '单位数量';
+    if (/liquid volume/i.test(s)) return '液体容量';
+    if (/number of items/i.test(s)) return '商品数量';
+    if (/net content/i.test(s)) return '净含量';
+    if (/^volume$/i.test(s)) return '容量';
+    if (/单位计数|件数/.test(s)) return '单位数量';
+    if (/液体体积/.test(s)) return '液体容量';
     return s;
   };
   const add = (label, value) => {
@@ -339,13 +357,34 @@ function parseSizeWeightSpecs($) {
     const v0 = cleanText(value);
     if (!l0 || !v0 || !LABEL.test(l0)) return;
     const l = normalize(l0);
+    // 尺寸行里带重量时拆成两行：尺寸、重量
+    if (/尺寸/.test(l)) {
+      const m = v0.match(/^([^;；]+)[;；]\s*(.+)$/);
+      if (m && /kg|公斤|千克|克|斤|oz|ounce|pound|lb\b|磅|盎司/i.test(m[2])) {
+        add(l0, m[1]);
+        add('Item Weight', m[2]);
+        return;
+      }
+    }
     if (seen.has(l)) return;
     seen.add(l);
+    // 单位数量是「几件 × 容量」，保留原单位并附上换算后的重量
+    if (l === '单位数量') {
+      const zh = v0
+        .replace(/(\d+(?:\.\d+)?)\s*(?:fluid\s*ounces?|fl\.?\s*oz)\b/gi, (m, n) => n + ' 液量盎司')
+        .replace(/(\d+(?:\.\d+)?)\s*(?:ounces?|oz)\b/gi, (m, n) => n + ' 盎司')
+        .replace(/(\d+(?:\.\d+)?)\s*(?:pounds?|lbs?)\b/gi, (m, n) => n + ' 磅')
+        .replace(/(\d+(?:\.\d+)?)\s*(?:grams?|g)\b/gi, (m, n) => n + ' 克')
+        .replace(/(\d+(?:\.\d+)?)\s*(?:count|ct)\b/gi, (m, n) => n + ' 件');
+      const kg = ozToKg(v0);
+      out.push(l + '：' + (kg !== v0 ? `${zh}（${kg}）` : zh));
+      return;
+    }
     out.push(l + '：' + ozToKg(v0));
   };
 
   // 商品信息表格（技术参数 / 详情表）
-  $('#productDetails_techSpec_section_1 tr, #productDetails_detailBullets_sections1 tr, #productDetails_db_sections tr, #productDetails_feature_div tr').each((_, tr) => {
+  $('#productDetails_techSpec_section_1 tr, #productDetails_detailBullets_sections1 tr, #productDetails_db_sections tr, #productDetails_feature_div tr, #prodDetails tr, #productOverview_feature_div tr').each((_, tr) => {
     const th = cleanText($(tr).find('th').first().text());
     const td = cleanText($(tr).find('td').first().text());
     if (th && td) add(th, td);
