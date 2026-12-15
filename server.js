@@ -305,6 +305,62 @@ function parseDetailRow($, keywords) {
   return null;
 }
 
+/**
+ * 把文本里的盎司统一换算成 kg（如 1.38 Ounces -> 0.039 kg）
+ */
+function ozToKg(text) {
+  if (!text) return text;
+  const fmt = (v) => {
+    const s = v.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+    return s + ' kg';
+  };
+  return String(text)
+    .replace(/(\d+(?:\.\d+)?)\s*(?:ounces?|oz)\b/gi, (m, n) => fmt(parseFloat(n) * 0.0283495))
+    .replace(/(\d+(?:\.\d+)?)\s*(?:pounds?|lbs?)\b/gi, (m, n) => fmt(parseFloat(n) * 0.45359237))
+    .replace(/(\d+(?:\.\d+)?)\s*(?:克|grams?\b|g\b)/gi, (m, n) => fmt(parseFloat(n) / 1000));
+}
+
+/**
+ * 采集「尺寸 / 重量」类参数（用于「关于此商品」展示）
+ */
+function parseSizeWeightSpecs($) {
+  const out = [];
+  const seen = new Set();
+  const LABEL = /^(item weight|product dimensions|package dimensions|商品重量|物品重量|产品重量|商品尺寸|包装尺寸|净含量|容量|尺寸|重量|单件重量)$/i;
+  const normalize = (l) => {
+    const s = String(l).trim();
+    if (/item weight/i.test(s)) return '商品重量';
+    if (/product dimensions/i.test(s)) return '商品尺寸';
+    if (/package dimensions/i.test(s)) return '包装尺寸';
+    return s;
+  };
+  const add = (label, value) => {
+    const l0 = cleanText(label).replace(/[:：]\s*$/, '');
+    const v0 = cleanText(value);
+    if (!l0 || !v0 || !LABEL.test(l0)) return;
+    const l = normalize(l0);
+    if (seen.has(l)) return;
+    seen.add(l);
+    out.push(l + '：' + ozToKg(v0));
+  };
+
+  // 商品信息表格（技术参数 / 详情表）
+  $('#productDetails_techSpec_section_1 tr, #productDetails_detailBullets_sections1 tr, #productDetails_db_sections tr, #productDetails_feature_div tr').each((_, tr) => {
+    const th = cleanText($(tr).find('th').first().text());
+    const td = cleanText($(tr).find('td').first().text());
+    if (th && td) add(th, td);
+  });
+
+  // 详情项目列表（Item Weight : 1.38 Ounces）
+  $('#detailBullets_feature_div li').each((_, li) => {
+    const t = cleanText($(li).text());
+    const idx = t.search(/[:：]/);
+    if (idx > 0) add(t.slice(0, idx), t.slice(idx + 1));
+  });
+
+  return out;
+}
+
 function parseBrand($) {
   // 优先从商品详情表（productDetails_db_sections / detailBullets）里取"品牌"字段
   // 注意：表格里的"品牌"就是真正的商品品牌（Boka、Pure Protein），而 byline 是店铺名（旗舰店）
@@ -990,6 +1046,10 @@ async function scrape(productUrl) {
 
   const brand = parseBrand($);
   const dimensions = parseDimensions($);
+
+  // 「关于此商品」改为尺寸/重量数据（盎司自动换算成 kg）
+  const specs = parseSizeWeightSpecs($);
+  if (specs.length) bullets = specs;
 
   // 英文页：尽早开始翻译（与变体图、视频并行），避免最后时间不够
   const translatePromise = (title && !/[\u4e00-\u9fa5]/.test(title))
