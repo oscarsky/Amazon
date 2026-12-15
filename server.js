@@ -2546,25 +2546,36 @@ async function downloadImageList(urls, btn){
     }
     if(dirHandle){
       let success = 0;
+      const failed = [];
+      const renamed = [];
       for(let i = 0; i < urls.length; i++){
         btn.innerHTML = '<span class="spinner"></span> 保存中 ' + (i+1) + '/' + urls.length;
         try{
           const src = urls[i];
           const dlUrl = '/api/proxy_image?url=' + encodeURIComponent(src);
           const resp = await fetch(dlUrl);
-          if(!resp.ok) continue;
+          if(!resp.ok){ failed.push((i+1) + '.jpg'); continue; }
           const blob = await resp.blob();
           // 统一命名为 1.jpg、2.jpg…；同名文件会被覆盖
           const bt = (blob.type || '').toLowerCase();
           const ext = bt.includes('png') ? '.png' : bt.includes('webp') ? '.webp' : bt.includes('gif') ? '.gif' : '.jpg';
-          const fileName = (success + 1) + ext;
-          await writeBlobToDir(dirHandle, fileName, blob);
+          const fileName = (i + 1) + ext;
+          try{
+            await writeBlobToDir(dirHandle, fileName, blob);
+          }catch(e1){
+            // 同名文件被其他程序占用时，换个名字保存，保证这张图不丢
+            const alt = (i + 1) + '_' + Date.now().toString().slice(-3) + ext;
+            await writeBlobToDir(dirHandle, alt, blob);
+            renamed.push(fileName + '→' + alt);
+          }
           success++;
-        }catch(e){}
+        }catch(e){ failed.push((i+1) + '.jpg'); }
       }
       btn.disabled = false;
       btn.innerHTML = origText;
-      toast('已保存 ' + success + ' 张图片到上次的文件夹');
+      if(failed.length) toast('已保存 ' + success + ' 张，失败 ' + failed.join('、') + '（请关闭占用该文件的程序后重试）');
+      else if(renamed.length) toast('已保存 ' + success + ' 张；' + renamed.join('、') + '（原文件被占用，已另存为新名字）');
+      else toast('已保存 ' + success + ' 张图片到上次的文件夹');
       return;
     }
   }
@@ -2581,7 +2592,7 @@ async function downloadImageList(urls, btn){
       // 统一命名为 1.jpg、2.jpg…
       const bt = (blob.type || '').toLowerCase();
       const ext = bt.includes('png') ? '.png' : bt.includes('webp') ? '.webp' : bt.includes('gif') ? '.gif' : '.jpg';
-      const fileName = (success + 1) + ext;
+      const fileName = (i + 1) + ext;
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = fileName;
