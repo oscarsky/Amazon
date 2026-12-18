@@ -970,6 +970,133 @@ function convertVideoToMp4(m3u8Url, maxMs) {
 }
 
 /**
+ * 本地 ts -> mp4（ffmpeg 只做封装转换，不再依赖网络，稳定且快）
+ */
+function runFfmpegLocal(inputPath, outPath, maxMs) {
+  return new Promise((resolve) => {
+    const ffmpegPath = require('ffmpeg-static');
+    const proc = spawn(ffmpegPath, ['-y', '-i', inputPath, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', outPath], { stdio: 'ignore' });
+    const timer = setTimeout(() => {
+      try { proc.kill(); } catch (e) {}
+      resolve(false);
+    }, Math.max(5000, Number(maxMs) || 20000));
+    proc.on('error', () => { clearTimeout(timer); resolve(false); });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 && fs.existsSync(outPath) && fs.statSync(outPath).size > 1024);
+    });
+  });
+}
+
+/**
+ * 自己下载 HLS 分片再本地转封装：避开 ffmpeg 直连 CDN 容易超时的问题
+ */
+let lastVideoDebug = null;
+async function downloadHlsToMp4(m3u8Url, maxMs) {
+  const t0 = Date.now();
+  const remaining = () => maxMs - (Date.now() - t0);
+  const dbg = lastVideoDebug = { stage: 'start', ok: false };
+  const getText = async (url) => {
+    try {
+      const r = await axios.get(url, {
+        headers: buildHeaders(), responseType: 'text', timeout: 8000,
+        validateStatus: () => true, transformResponse: (x) => x,
+      });
+      dbg.m3u8Status = r.status;
+      dbg.m3u8Len = typeof r.data === 'string' ? r.data.length : -1;
+      return r.status === 200 && typeof r.data === 'string' ? r.data : '';
+    } catch (e) {
+      dbg.m3u8Err = e.message;
+      return '';
+    }
+  };
+  try {
+    if (!m3u8Url) return null;
+    dbg.stage = 'm3u8';
+    let playlistUrl = m3u8Url;
+    let text = await getText(m3u8Url);
+    if (!text || !text.includes('#EXTM3U')) return null;
+    // 主播放列表：下钻到第一条子列表（分辨率最低，体积最小）
+    const firstMedia = text.split(/\r?\n/).map(l => l.trim()).find(l => l && !l.startsWith('#'));
+    if (/EXT-X-STREAM-INF/i.test(text) && firstMedia) {
+      playlistUrl = new URL(firstMedia, m3u8Url).toString();
+      text = await getText(playlistUrl);
+      if (!text || !text.includes('#EXTM3U')) return null;
+    }
+    const segs = text.split(/\r?\n/).map(l => l.trim())
+      .filter(l => l && !l.startsWith('#'))
+      .map(l => new URL(l, playlistUrl).toString());
+    dbg.segs = segs.length;
+    if (!segs.length) return null;
+    dbg.stage = 'segments';
+    const bufs = new Array(segs.length);
+    let segErr = '';
+    const missingCount = () => {
+      let n = 0;
+      for (let i = 0; i < bufs.length; i++) if (!bufs[i]) n++;
+      return n;
+    };
+    const fetchSeg = async (i) => {
+      for (let attempt = 0; attempt < 3 && !bufs[i]; attempt++) {
+        const to = Math.max(1500, Math.min(8000, remaining() - 300));
+        try {
+          const sr = await axios.get(segs[i], {
+            headers: buildHeaders(), responseType: 'arraybuffer', timeout: to,
+            validateStatus: () => true, maxContentLength: 30 * 1024 * 1024,
+          });
+          if (sr.status === 200) bufs[i] = Buffer.from(sr.data);
+          else segErr = 'segment ' + sr.status;
+        } catch (e) {
+          segErr = e.message;
+        }
+        if (!bufs[i]) await new Promise(rs => setTimeout(rs, 150));
+      }
+    };
+    let cursor = 0;
+    const workers = Array.from({ length: 6 }, async () => {
+      while (cursor < segs.length && remaining() > 1200) {
+        await fetchSeg(cursor++);
+      }
+    });
+    await Promise.all(workers);
+    // 还有漏的分片，用剩余时间再补几轮（CDN 的某些 IP 会连接超时）
+    while (missingCount() > 0 && remaining() > 1500) {
+      const missing = [];
+      for (let i = 0; i < segs.length; i++) if (!bufs[i]) missing.push(i);
+      await Promise.all(missing.slice(0, 12).map(fetchSeg));
+      if (remaining() <= 1500) break;
+    }
+    dbg.failed = missingCount();
+    dbg.segErr = segErr;
+    if (missingCount() > 0) return null;
+    dbg.stage = 'ffmpeg';
+    const stamp = Date.now() + '_' + Math.random().toString(36).slice(2);
+    const tsPath = path.join(TMP_DIR, `amz_vid_${stamp}.ts`);
+    const outPath = path.join(TMP_DIR, `amz_vid_${stamp}.mp4`);
+    fs.writeFileSync(tsPath, Buffer.concat(bufs));
+    const ok = await runFfmpegLocal(tsPath, outPath, Math.max(3000, remaining() - 300));
+    try { fs.unlinkSync(tsPath); } catch (e) {}
+    if (!ok) { try { fs.unlinkSync(outPath); } catch (e) {} dbg.ffmpegOk = false; return null; }
+    dbg.ok = true;
+    return outPath;
+  } catch (e) {
+    dbg.err = e.message;
+    return null;
+  }
+}
+
+/**
+ * 启动视频转换：优先自己下分片再本地转封装，失败再用 ffmpeg 直连兜底
+ */
+function startVideoConversion(m3u8Url, budgetMs) {
+  return (async () => {
+    const p = await downloadHlsToMp4(m3u8Url, Math.max(4000, budgetMs - 5000));
+    if (p) return p;
+    return convertVideoToMp4(m3u8Url, 6000);
+  })();
+}
+
+/**
  * 给 Promise 加超时，超时返回 null（不阻塞主流程）
  */
 function withTimeout(p, ms) {
@@ -1178,7 +1305,7 @@ async function scrape(productUrl) {
   let convertMs = 0;
   if (!video && mainVideo && mainVideo.stream720) {
     convertMs = Math.max(2000, Math.min(22000, DEADLINE - Date.now() - 2500));
-    if (convertMs >= 3000) videoPromise = convertVideoToMp4(mainVideo.convert480 || mainVideo.stream720, convertMs);
+    if (convertMs >= 3000) videoPromise = startVideoConversion(mainVideo.convert480 || mainVideo.stream720, convertMs);
   }
 
   // 从 colorImages 中获取变体名称 -> 高清图片数组 的映射（名称为英文原文）
@@ -1428,7 +1555,7 @@ async function scrape(productUrl) {
   if (!video) video = mainVideo;
   if (video && video.stream720 && !videoPromise) {
     convertMs = Math.max(2000, Math.min(22000, DEADLINE - Date.now() - 2000));
-    if (convertMs >= 3000) videoPromise = convertVideoToMp4(video.convert480 || video.stream720, convertMs);
+    if (convertMs >= 3000) videoPromise = startVideoConversion(video.convert480 || video.stream720, convertMs);
   }
 
   // 视频已提前开始转码；转不了就不要视频
@@ -1463,7 +1590,7 @@ async function scrape(productUrl) {
     } catch (e) { /* ignore */ }
   }
 
-  return { title, price: priceDetail.total, priceDetail, bullets, images, video: videoResult, brand, dimensions, variants, url: productUrl, _debug: { galleryInCount: initial.length, galleryFinal: galleryImgs.length, variantCount: variants.length, translated } };
+  return { title, price: priceDetail.total, priceDetail, bullets, images, video: videoResult, brand, dimensions, variants, url: productUrl, _debug: { galleryInCount: initial.length, galleryFinal: galleryImgs.length, variantCount: variants.length, translated, videoDebug: lastVideoDebug } };
 }
 
 // ==================== 路由 ====================
@@ -1924,16 +2051,33 @@ app.get('/api/video_proxy', async (req, res) => {
     return res.status(400).json({ error: '无效的视频地址' });
   }
   try {
-    const r = await axios.get(u, {
-      headers: buildHeaders(),
-      responseType: 'stream',
-      timeout: 25000,
-      maxRedirects: 5,
-      validateStatus: () => true,
-    });
-    if (r.status !== 200) return res.status(502).json({ error: '视频获取失败（' + r.status + '）' });
+    let r = null;
+    let lastErr = null;
+    // CDN 偶发连接超时，重试几次（timeout 只限制响应头等待，正文可持续流式下载）
+    for (let attempt = 0; attempt < 3 && !r; attempt++) {
+      try {
+        const resp = await axios.get(u, {
+          headers: buildHeaders(),
+          responseType: 'stream',
+          timeout: 12000,
+          maxRedirects: 5,
+          validateStatus: () => true,
+        });
+        if (resp.status === 200) {
+          r = resp;
+        } else {
+          try { resp.data && resp.data.destroy && resp.data.destroy(); } catch (e) {}
+          lastErr = new Error('HTTP ' + resp.status);
+        }
+      } catch (e) {
+        lastErr = e;
+      }
+      if (!r) await new Promise(rs => setTimeout(rs, 300 * (attempt + 1)));
+    }
+    if (!r) return res.status(502).json({ error: '视频获取失败，请稍后重试（' + (lastErr && lastErr.message || '') + '）' });
     res.setHeader('Content-Type', r.headers['content-type'] || 'video/mp4');
     res.setHeader('Content-Disposition', 'attachment; filename="amazon_product_video.mp4"');
+    if (r.headers['content-length']) res.setHeader('Content-Length', r.headers['content-length']);
     r.data.pipe(res);
   } catch (e) {
     if (!res.headersSent) res.status(500).json({ error: '视频下载失败: ' + e.message });
@@ -2790,9 +2934,13 @@ async function downloadVideoUrl(urlEnc, btn){
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 保存中...';
   try{
-    // 优先从 Amazon CDN 直接下载（带宽好、速度快），失败再走后端代理
+    // 先试 CDN 直连（最多等 5s）；国内网络直连常卡住，超时立刻走后端代理
     let resp = null;
-    try{ resp = await fetch(url); }catch(e){ resp = null; }
+    try{
+      const ctrl = new AbortController();
+      const t = setTimeout(()=>ctrl.abort(), 5000);
+      try{ resp = await fetch(url, { signal: ctrl.signal }); } finally { clearTimeout(t); }
+    }catch(e){ resp = null; }
     if(!resp || !resp.ok){
       resp = await fetch('/api/video_proxy?url=' + encodeURIComponent(url));
     }
