@@ -2807,12 +2807,25 @@ async function acquireDir(){
   return (await getSavedDir(true)) || (await pickSavedDir());
 }
 async function writeBlobToDir(dir, name, blob){
-  const fh = await dir.getFileHandle(name, { create: true });
-  const w = await fh.createWritable();
-  await w.write(blob);
-  await w.close();
-  const f = await fh.getFile();
-  if(blob.size && f.size !== blob.size) throw new Error('写入不完整（' + f.size + '/' + blob.size + ' 字节）');
+  const doWrite = async (fh) => {
+    const w = await fh.createWritable();
+    await w.write(blob);
+    await w.close();
+    const f = await fh.getFile();
+    if(blob.size && f.size !== blob.size) throw new Error('写入不完整（' + f.size + '/' + blob.size + ' 字节）');
+  };
+  let fh = await dir.getFileHandle(name, { create: true });
+  try{
+    await doWrite(fh);
+  }catch(e){
+    // 文件在磁盘上被改动/同步过，句柄缓存状态失效：重新取一次句柄再写
+    if(e && (e.name === 'InvalidStateError' || e.name === 'NotFoundError')){
+      fh = await dir.getFileHandle(name, { create: true });
+      await doWrite(fh);
+    }else{
+      throw e;
+    }
+  }
 }
 
 // 通用下载一组图片（抽取 downloadAllImages 逻辑）
@@ -2831,6 +2844,7 @@ async function downloadImageList(urls, btn){
     }
     if(dirHandle){
       let success = 0;
+      let fallbackSaved = 0;
       const failed = [];
       const renamed = [];
       for(let i = 0; i < urls.length; i++){
@@ -2850,8 +2864,20 @@ async function downloadImageList(urls, btn){
           }catch(e1){
             // 同名文件被其他程序占用时，换个名字保存，保证这张图不丢
             const alt = (i + 1) + '_' + Date.now().toString().slice(-3) + ext;
-            await writeBlobToDir(dirHandle, alt, blob);
-            renamed.push(fileName + '→' + alt);
+            try{
+              await writeBlobToDir(dirHandle, alt, blob);
+              renamed.push(fileName + '→' + alt);
+            }catch(e2){
+              // 文件夹句柄失效（被移动/云同步冲突）：退回浏览器默认下载
+              const a = document.createElement('a');
+              a.href = URL.createObjectURL(blob);
+              a.download = fileName;
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              setTimeout(()=>URL.revokeObjectURL(a.href), 3000);
+              fallbackSaved++;
+            }
           }
           success++;
         }catch(e){ failed.push((i+1) + '.jpg'); }
@@ -2859,6 +2885,7 @@ async function downloadImageList(urls, btn){
       btn.disabled = false;
       btn.innerHTML = origText;
       if(failed.length) toast('已保存 ' + success + ' 张，失败 ' + failed.join('、') + '（请关闭占用该文件的程序后重试）');
+      else if(fallbackSaved) toast('已保存 ' + success + ' 张；其中 ' + fallbackSaved + ' 张因文件夹失效改为保存到浏览器下载目录');
       else if(renamed.length) toast('已保存 ' + success + ' 张；' + renamed.join('、') + '（原文件被占用，已另存为新名字）');
       else toast('已保存 ' + success + ' 张图片到上次的文件夹');
       return;
@@ -2899,37 +2926,50 @@ async function downloadSelectedImages(){
   await downloadImageList(urls, document.getElementById('dlSelBtn'));
 }
 
-async function saveVideoBlob(blob, fh){
-  if(fh){
+// 选好位置后立刻创建可写流：大视频下载可能耗时几十秒，句柄状态会过期
+async function openVideoWritable(fh){
+  if(!fh) return null;
+  try{ return await fh.createWritable(); }
+  catch(e){ toast('所选位置不可写（' + e.message + '），将保存到浏览器下载目录'); return null; }
+}
+
+async function saveVideoBlob(blob, writable, fh){
+  if(writable){
     try{
-      const w = await fh.createWritable();
-      await w.write(blob);
-      await w.close();
-      const f = await fh.getFile();
-      if(blob.size && f.size !== blob.size) throw new Error('写入不完整（' + f.size + '/' + blob.size + ' 字节）');
+      await writable.write(blob);
+      await writable.close();
+      if(fh){
+        try{
+          const f = await fh.getFile();
+          if(blob.size && f.size !== blob.size) throw new Error('写入不完整（' + f.size + '/' + blob.size + ' 字节）');
+        }catch(e){ if(/写入不完整/.test(e.message)) throw e; }
+      }
       toast('视频已保存');
       return;
     }catch(e){
-      toast('保存失败: ' + e.message);
-      return;
+      try{ await writable.abort(); }catch(_){}
+      toast('所选位置写入失败（' + e.message + '），已改为浏览器默认下载');
     }
   }
-  // 浏览器不支持保存对话框时，退回普通下载
+  // 浏览器不支持保存对话框 / 所选文件被占用或云端同步冲突时，退回普通下载
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'amazon_product_video.mp4';
+  document.body.appendChild(a);
   a.click();
-  setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
-  toast('视频下载完成');
+  document.body.removeChild(a);
+  setTimeout(()=>URL.revokeObjectURL(a.href), 3000);
+  toast('视频下载完成（保存在浏览器下载目录）');
 }
 
 async function downloadVideoUrl(urlEnc, btn){
   const url = decodeURIComponent(urlEnc);
   const orig = btn.innerHTML;
-  let dir = null;
+  let fh = null, writable = null;
   if(window.showSaveFilePicker){
-    try{ dir = await pickVideoFile(); }
+    try{ fh = await pickVideoFile(); }
     catch(e){ if(e.name !== 'AbortError') toast('无法选择保存位置: ' + e.message); return; }
+    writable = await openVideoWritable(fh);
   }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 保存中...';
@@ -2944,42 +2984,67 @@ async function downloadVideoUrl(urlEnc, btn){
     if(!resp || !resp.ok){
       resp = await fetch('/api/video_proxy?url=' + encodeURIComponent(url));
     }
-    if(!resp.ok){ const j = await resp.json().catch(()=>({})); toast(j.error || '下载失败'); return; }
-    await saveVideoBlob(await resp.blob(), dir);
-  }catch(e){ toast('下载失败: ' + e.message); }
+    if(!resp.ok){
+      const j = await resp.json().catch(()=>({}));
+      if(writable){ try{ await writable.abort(); }catch(_){} }
+      toast(j.error || '下载失败');
+      return;
+    }
+    await saveVideoBlob(await resp.blob(), writable, fh);
+  }catch(e){
+    if(writable){ try{ await writable.abort(); }catch(_){} }
+    toast('下载失败: ' + e.message);
+  }
   finally{ btn.disabled = false; btn.innerHTML = orig; }
 }
 
 async function downloadVideoFile(pathEnc, btn){
   const orig = btn.innerHTML;
-  let dir = null;
+  let fh = null, writable = null;
   if(window.showSaveFilePicker){
-    try{ dir = await pickVideoFile(); }
+    try{ fh = await pickVideoFile(); }
     catch(e){ if(e.name !== 'AbortError') toast('无法选择保存位置: ' + e.message); return; }
+    writable = await openVideoWritable(fh);
   }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 保存中...';
   try{
     const resp = await fetch('/api/video_download?file=' + pathEnc);
-    if(!resp.ok){ const j = await resp.json().catch(()=>({})); toast(j.error || '下载失败'); return; }
-    await saveVideoBlob(await resp.blob(), dir);
-  }catch(e){ toast('下载失败: ' + e.message); }
+    if(!resp.ok){
+      const j = await resp.json().catch(()=>({}));
+      if(writable){ try{ await writable.abort(); }catch(_){} }
+      toast(j.error || '下载失败');
+      return;
+    }
+    await saveVideoBlob(await resp.blob(), writable, fh);
+  }catch(e){
+    if(writable){ try{ await writable.abort(); }catch(_){} }
+    toast('下载失败: ' + e.message);
+  }
   finally{ btn.disabled = false; btn.innerHTML = orig; }
 }
 
 async function downloadVideo(m3u8, btn){
-  let dir = null;
+  let fh = null, writable = null;
   if(window.showSaveFilePicker){
-    try{ dir = await pickVideoFile(); }
+    try{ fh = await pickVideoFile(); }
     catch(e){ if(e.name !== 'AbortError') toast('无法选择保存位置: ' + e.message); return; }
+    writable = await openVideoWritable(fh);
   }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 转换中...';
   try{
     const resp = await fetch('/api/video',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:m3u8})});
-    if(!resp.ok){ const j=await resp.json().catch(()=>({})); toast(j.error||'下载失败'); btn.disabled=false; btn.textContent='⬇ 下载视频'; return; }
-    await saveVideoBlob(await resp.blob(), dir);
-  }catch(e){ toast('下载失败: '+e.message); }
+    if(!resp.ok){
+      const j=await resp.json().catch(()=>({}));
+      if(writable){ try{ await writable.abort(); }catch(_){} }
+      toast(j.error||'下载失败'); btn.disabled=false; btn.textContent='⬇ 下载视频'; return;
+    }
+    await saveVideoBlob(await resp.blob(), writable, fh);
+  }catch(e){
+    if(writable){ try{ await writable.abort(); }catch(_){} }
+    toast('下载失败: '+e.message);
+  }
   finally{ btn.disabled=false; btn.textContent='⬇ 下载视频'; }
 }
 
