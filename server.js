@@ -259,7 +259,8 @@ async function fetchAmazonEnglish(productUrl) {
     const parsed = new URL(productUrl);
     parsed.searchParams.set('language', 'en_US');
     parsed.searchParams.set('currency', 'USD');
-    parsed.searchParams.delete('shipToCountry');
+    // 显式按美国站配送，避免「无法发往中国」的型号被隐藏
+    parsed.searchParams.set('shipToCountry', 'US');
     const headers = buildHeaders();
     headers['Referer'] = 'https://www.amazon.com/';
     const sessionCk = await getAmazonSession();
@@ -999,6 +1000,29 @@ function parseTwisterDims(html) {
 }
 
 /**
+ * 用美国站配送抓取 twister 变体数据
+ * 中国配送页会把「无法发往中国」的变体标记为 UNAVAILABLE 甚至不返回，
+ * 美国站数据才包含全部在售型号。
+ */
+async function fetchUsTwisterDims(asin) {
+  if (!asin) return null;
+  try {
+    const headers = buildHeaders();
+    headers['Referer'] = 'https://www.amazon.com/';
+    const ck = await getAmazonSession();
+    headers['Cookie'] = ck || '';
+    const r = await axios.get('https://www.amazon.com/dp/' + asin + '?language=en_US&currency=USD&shipToCountry=US', {
+      headers, timeout: 6000, maxRedirects: 5, decompress: true, validateStatus: () => true,
+    });
+    const data = typeof r.data === 'string' ? r.data : '';
+    if (!data || data.includes('validateCaptcha')) return null;
+    return parseTwisterDims(data);
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
  * 从多个变体维度中挑出需要展示的维度（尺寸类 + 风味类 + 颜色类）
  * 顺序：尺寸 → 风味 → 颜色
  */
@@ -1007,14 +1031,48 @@ function pickVariantDimKeys(dims) {
   const SIZE = /size|capacity|weight|volume|count|quantity|number/i;
   const FLAVOR = /flavor|flavour|scent|taste|口味|风味/i;
   const COLOR = /color|colour|颜色|色/i;
-  const BAD = /pattern|style|configuration|款式|图案/i;
+  // style 也是真实型号维度（如礼品篮的 7 个 styles），不能排除
+  const BAD = /pattern|configuration/;
   const out = [];
   const push = (k) => { if (k && !out.includes(k)) out.push(k); };
   push(keys.find(k => SIZE.test(k) && !BAD.test(k)));
   push(keys.find(k => FLAVOR.test(k) && !BAD.test(k)));
   push(keys.find(k => COLOR.test(k) && !BAD.test(k)));
-  if (!out.length) push(keys.find(k => !BAD.test(k)));
+  if (!out.length) push(keys.find(k => !BAD.test(k)) || keys[0]);
   return out;
+}
+
+/**
+ * 从页面变体选择器里的 swatch 图提取「型号名 -> 图片」
+ * 不受「是否可发往中国」影响，一次拿到全部型号的官方图片
+ */
+function parseSwatchImageMap($) {
+  const map = {};
+  const order = [];
+  const sel = [
+    '#twister img',
+    '.inline-twister img',
+    '.inline-twister-swatch img',
+    '#variation_size_name img',
+    '#variation_style_name img',
+    '#variation_color_name img',
+    '[data-defaultasin] img',
+  ].join(', ');
+  $(sel).each((_, el) => {
+    const alt = cleanText($(el).attr('alt') || '');
+    const src = $(el).attr('src') || $(el).attr('data-src') || '';
+    if (!alt || !src || !src.includes('/images/I/')) return;
+    // 这类是纯色小方块，放大也没意义
+    if (src.includes('SY50') || src.includes('US40')) return;
+    const m = src.match(/\/images\/I\/([A-Za-z0-9+\-]+)\._/);
+    if (!m) return;
+    const img = `https://m.media-amazon.com/images/I/${m[1]}._SL1500_.jpg`;
+    if (!map[alt]) {
+      map[alt] = img;
+      order.push(alt);
+    }
+  });
+  return { map, order };
 }
 
 // 变体 ASIN -> 主图 URL 缓存（避免重复请求同一变体页）
@@ -1022,21 +1080,34 @@ const variantImgCache = new Map();
 
 async function fetchVariantMainImage(asin) {
   if (variantImgCache.has(asin)) return variantImgCache.get(asin);
-  let result = null;
-  try {
-    const headers = buildHeaders();
-    headers['Referer'] = 'https://www.amazon.com/';
-    const ck = await getAmazonSession();
-    headers['Cookie'] = ck ? 'lc-main=zh_CN; i18n-prefs=CNY; ' + ck : 'lc-main=zh_CN; i18n-prefs=CNY';
-    const r = await axios.get('https://www.amazon.com/dp/' + asin, {
-      headers, timeout: 6000, maxRedirects: 5, decompress: true,
-    });
-    const data = typeof r.data === 'string' ? r.data : '';
-    if (data && !data.includes('validateCaptcha')) {
-      const m = data.match(/"hiRes":"(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/);
-      if (m) result = m[1];
-    }
-  } catch (e) { /* ignore */ }
+  const tryOnce = async (cookiePrefix, urlSuffix) => {
+    try {
+      const headers = buildHeaders();
+      headers['Referer'] = 'https://www.amazon.com/';
+      const ck = await getAmazonSession();
+      headers['Cookie'] = ck ? cookiePrefix + '; ' + ck : cookiePrefix;
+      const r = await axios.get('https://www.amazon.com/dp/' + asin + urlSuffix, {
+        headers, timeout: 6000, maxRedirects: 5, decompress: true, validateStatus: () => true,
+      });
+      const data = typeof r.data === 'string' ? r.data : '';
+      if (!data || data.includes('validateCaptcha')) return null;
+      const pats = [
+        /"hiRes":"(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/,
+        /"large":"(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/,
+        /data-old-hires="(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/,
+        /id="landingImage"[^>]*\bsrc="(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/,
+        /"og:image"\s+content="(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/,
+      ];
+      for (const p of pats) {
+        const m = data.match(p);
+        if (m) return m[1];
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  };
+  let result = await tryOnce('lc-main=zh_CN; i18n-prefs=CNY', '');
+  // 中国配送页可能不给「无法发往中国」型号的图，改用美国站重试
+  if (!result) result = await tryOnce('lc-main=en_US; i18n-prefs=USD', '?language=en_US&currency=USD&shipToCountry=US');
   if (variantImgCache.size > 300) variantImgCache.clear();
   variantImgCache.set(asin, result);
   return result;
@@ -1158,9 +1229,33 @@ async function scrape(productUrl) {
 
   // 1) 优先：亚马逊 twister 数据（sortedDimValuesForAllDims）——取「尺寸类 + 风味类」维度，
   //    每个值都带 defaultAsin，其真实图片 = 对应 ASIN 商品页主图
-  const twisterDims = parseTwisterDims(html);
-  const dimKeys = twisterDims ? pickVariantDimKeys(twisterDims) : [];
+  let twisterDims = parseTwisterDims(html);
+  let dimKeys = twisterDims ? pickVariantDimKeys(twisterDims) : [];
   const currentAsin = ((productUrl.match(/\/dp\/([A-Z0-9]{10})/i) || [])[1] || '').toUpperCase();
+  // 中国配送页会隐藏/置灰「无法发往中国」的型号；改用美国站数据补齐全部在售型号
+  const cnIncomplete = twisterDims && (
+    dimKeys.length === 0 ||
+    Object.values(twisterDims).some(arr => Array.isArray(arr) && arr.some(v => v && v.dimensionValueState === 'UNAVAILABLE'))
+  );
+  let usingUsDims = false;
+  if (cnIncomplete) {
+    const capUs = Math.max(2000, Math.min(6000, DEADLINE - Date.now() - 12000));
+    const countVals = (d) => Object.values(d || {}).reduce((n, arr) => n + (Array.isArray(arr) ? arr.length : 0), 0);
+    let usDims = null;
+    // 英文页（美国站配送）已在并行抓取，优先复用它，避免多一次请求
+    const enHtml = await withTimeout(enHtmlPromise, capUs);
+    if (enHtml) usDims = parseTwisterDims(enHtml);
+    if (!usDims || countVals(usDims) <= countVals(twisterDims)) {
+      const extra = await withTimeout(fetchUsTwisterDims(currentAsin), Math.max(1500, Math.min(4000, DEADLINE - Date.now() - 10000)));
+      if (extra && countVals(extra) > countVals(usDims || twisterDims)) usDims = extra;
+    }
+    // 美国站数据同等或更全时优先（状态代表美国站真实库存，不受中国配送限制）
+    if (usDims && countVals(usDims) >= countVals(twisterDims)) {
+      twisterDims = usDims;
+      dimKeys = pickVariantDimKeys(usDims);
+      usingUsDims = true;
+    }
+  }
   if (dimKeys.length) {
     const seenNames = new Set();
     const list = [];
@@ -1169,7 +1264,8 @@ async function scrape(productUrl) {
       const flavorDim = /flavor|flavour|scent|taste|口味|风味/i.test(k);
       for (const v of (twisterDims[k] || [])) {
         if (!v || !v.dimensionValueDisplayText) continue;
-        if (v.dimensionValueState === 'UNAVAILABLE' && !flavorDim) continue;
+        // 美国站数据：UNAVAILABLE 才是真正无货；中国站 UNAVAILABLE 可能只是「不发往中国」，需要保留
+        if (v.dimensionValueState === 'UNAVAILABLE' && !flavorDim && usingUsDims) continue;
         const name = cleanText(v.dimensionValueDisplayText);
         if (!name || seenNames.has(name)) continue;
         seenNames.add(name);
@@ -1181,8 +1277,14 @@ async function scrape(productUrl) {
       // 预留 6s 给后续处理，避免超过平台 30s 网关
       const capForVariants = Math.max(1500, Math.min(7000, DEADLINE - Date.now() - 6000));
       const imgMap = needFetch.length ? await fetchVariantMainImages(needFetch, capForVariants) : {};
-      for (const v of list) {
-        const img = v.asin === currentAsin ? fallbackImg : (imgMap[v.asin] || fallbackImg);
+      // 本页 swatch 图最准确（含中国不可售型号），优先使用
+      const { map: swatchMap, order: swatchOrder } = parseSwatchImageMap($);
+      for (let i = 0; i < list.length; i++) {
+        const v = list[i];
+        let img = swatchMap[v.name];
+        // 中英文名对不上时，按变体顺序对齐
+        if (!img && swatchOrder.length === list.length) img = swatchMap[swatchOrder[i]];
+        if (!img) img = v.asin === currentAsin ? fallbackImg : (imgMap[v.asin] || fallbackImg);
         variants.push({ name: v.name, image: img });
       }
     }
