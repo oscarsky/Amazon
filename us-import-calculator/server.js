@@ -60,9 +60,33 @@ function parsePriceText(raw) {
 }
 
 function extractPrice(html) {
-  const patterns = [
-    /id="corePriceDisplay_desktop_feature_div"[\s\S]{0,4000}?<span class="a-offscreen">([^<]{1,32})<\/span>/i,
-    /id="corePrice_feature_div"[\s\S]{0,4000}?<span class="a-offscreen">([^<]{1,32})<\/span>/i,
+  const core = html.match(/id="corePriceDisplay_desktop_feature_div"[\s\S]{0,6000}/i)
+    || html.match(/id="corePrice_desktop"[\s\S]{0,6000}/i);
+  const scope = core ? core[0] : html;
+
+  const listPatterns = [
+    /class="basisPrice"[\s\S]{0,500}?<span class="a-offscreen">([^<]{1,32})<\/span>/i,
+    /id="listPrice"[\s\S]{0,300}?<span class="a-offscreen">([^<]{1,32})<\/span>/i,
+    /data-a-strike="true"[\s\S]{0,300}?<span class="a-offscreen">([^<]{1,32})<\/span>/i,
+    /a-text-price[\s\S]{0,200}?<span class="a-offscreen">([^<]{1,32})<\/span>/i
+  ];
+
+  const currentPatterns = [
+    /<span class="a-offscreen">([^<]{1,32})<\/span>/i,
+    /id="price_inside_buybox"[^>]*>\s*([^<]{1,32})</i
+  ];
+
+  const tryPatterns = (source, patterns) => {
+    for (const re of patterns) {
+      const m = source.match(re);
+      if (!m) continue;
+      const p = parsePriceText(m[1]);
+      if (p && p.amount > 0) return p;
+    }
+    return null;
+  };
+
+  const fallbackPatterns = [
     /id="price_inside_buybox"[^>]*>\s*([^<]{1,32})</i,
     /id="priceblock_ourprice"[^>]*>\s*([^<]{1,32})</i,
     /id="priceblock_dealprice"[^>]*>\s*([^<]{1,32})</i,
@@ -71,13 +95,31 @@ function extractPrice(html) {
     /id="buybox"[\s\S]{0,6000}?<span class="a-offscreen">([$£€¥￥][^<]{0,20})<\/span>/i,
     /property="og:price:amount"\s+content="([^"]{1,24})"/i
   ];
-  for (const re of patterns) {
-    const m = html.match(re);
-    if (!m) continue;
-    const p = parsePriceText(m[1]);
-    if (p && p.amount > 0) return p;
+
+  if (core) {
+    const hit = tryPatterns(scope, listPatterns) || tryPatterns(scope, currentPatterns);
+    if (hit) return hit;
   }
-  return null;
+  return tryPatterns(html, fallbackPatterns);
+}
+
+function detailsRegion(html) {
+  const markers = [
+    'id="productDetails_feature_div"',
+    'id="prodDetails"',
+    'id="productDetails_techSpec_section_1"',
+    'id="productDetails_detailBullets_sections1"',
+    'id="detailBullets_feature_div"',
+    'id="productOverview_feature_div"',
+    'id="productDetails_db_sections"',
+    'id="productDetails_techSpec_section_2"'
+  ];
+  let start = -1;
+  for (const m of markers) {
+    const i = html.indexOf(m);
+    if (i >= 0 && (start < 0 || i < start)) start = i;
+  }
+  return start >= 0 ? html.slice(start, start + 60000) : '';
 }
 
 function parseWeightText(text) {
@@ -118,7 +160,40 @@ function pageText(html) {
   );
 }
 
+function weightInRegion(region) {
+  let m = region.match(/Item\s*Weight\s*<\/th>\s*<td[^>]*>([\s\S]{0,160}?)<\/td>/i);
+  if (m) {
+    const w = parseWeightText(stripTags(m[1]));
+    if (w) return w;
+  }
+
+  m = region.match(/Item\s*Weight[^<]{0,30}<\/span>\s*(?:<\/div>)?\s*<span[^>]*>([\s\S]{0,160}?)<\/span>/i);
+  if (m) {
+    const w = parseWeightText(stripTags(m[1]));
+    if (w) return w;
+  }
+
+  const i = region.search(/Item\s*Weight/i);
+  if (i >= 0) {
+    const w = parseWeightText(stripTags(region.slice(i, i + 300)));
+    if (w) return w;
+  }
+  return null;
+}
+
 function extractWeight(html) {
+  const region = detailsRegion(html);
+  if (region) {
+    const w = weightInRegion(region);
+    if (w) return w;
+  }
+
+  const measured = segmentAfter(html, /Measurements/i, 700);
+  if (measured) {
+    const w = parseWeightText(measured);
+    if (w) return w;
+  }
+
   const labels = [
     /Item\s*Weight/i,
     /Shipping\s*Weight/i,
