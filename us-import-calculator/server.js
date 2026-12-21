@@ -346,6 +346,40 @@ async function fetchPage(target) {
   return { ok: false, message: '亚马逊返回异常状态 ' + status };
 }
 
+const PEER_API = 'https://37k9e4qxh70lrplucwu.traesite.cn/api/scrape';
+
+async function peerScrape(target) {
+  try {
+    const res = await fetch(PEER_API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: target }),
+      signal: AbortSignal.timeout(50000)
+    });
+    if (!res.ok) return null;
+    const j = await res.json();
+    return j && j.ok && j.data ? j.data : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function weightFromBullets(bullets) {
+  if (!Array.isArray(bullets)) return null;
+  for (const b of bullets) {
+    if (!/重量|weight/i.test(String(b))) continue;
+    const w = parseWeightText(String(b));
+    if (w) return w;
+  }
+  return null;
+}
+
+function priceFromPeer(data) {
+  const detail = data.priceDetail || {};
+  const raw = detail.unit || detail.total || data.price;
+  return parsePriceText(raw);
+}
+
 async function handleParse(input) {
   const u = normalizeInputUrl(input);
   if (!u) return { ok: false, message: '链接无效，请填写 amazon.com 等亚马逊商品链接' };
@@ -355,12 +389,15 @@ async function handleParse(input) {
   if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.data;
 
   const desktop = await fetchPage(productUrl(u));
+  let result = null;
+  const diag = { desktop: desktop.ok ? 'ok' : desktop.message };
+
   if (desktop.ok) {
     const title = extractTitle(desktop.html);
     if (title) {
       const price = extractPrice(desktop.html);
       const weight = extractWeight(desktop.html);
-      return finish(asin, {
+      result = {
         source: 'desktop',
         title,
         price: price ? price.amount : null,
@@ -369,16 +406,17 @@ async function handleParse(input) {
         weightGram: weight ? weight.grams : null,
         weightText: weight ? weight.raw : null,
         unavailable: /outOfStockBuyBox_feature_div|Currently unavailable/i.test(desktop.html)
-      });
+      };
     }
   }
 
-  if (asin) {
+  if (!result && asin) {
     const mobile = await fetchPage('https://www.amazon.com/gp/aw/d/' + asin + '?language=en_US');
+    diag.mobile = mobile.ok ? 'ok' : mobile.message;
     if (mobile.ok) {
       const title = extractTitle(mobile.html);
       if (title) {
-        return finish(asin, {
+        result = {
           source: 'mobile',
           blocked: true,
           title,
@@ -387,12 +425,54 @@ async function handleParse(input) {
           priceText: null,
           weightGram: null,
           weightText: null
-        });
+        };
       }
     }
   }
 
-  return { ok: false, message: (desktop && desktop.message) || '抓取失败，请手动填写' };
+  if (!result || !result.price || !result.weightGram) {
+    const peer = await peerScrape(productUrl(u));
+    diag.peer = peer ? 'ok' : 'failed';
+    if (peer && peer.title) {
+      if (!result) {
+        result = {
+          source: 'peer',
+          title: peer.title,
+          price: null,
+          currency: null,
+          priceText: null,
+          weightGram: null,
+          weightText: null
+        };
+      }
+      if (!result.title) result.title = peer.title;
+      if (!result.weightGram) {
+        const w = weightFromBullets(peer.bullets);
+        if (w) {
+          result.weightGram = w.grams;
+          result.weightText = w.raw;
+        }
+      }
+      if (!result.price) {
+        const p = priceFromPeer(peer);
+        if (p) {
+          result.price = p.amount;
+          result.currency = p.currency;
+          result.priceText = p.text;
+          result.note = '价格为亚马逊展示的当前售价，非 List Price 原价，需要时请手动改成原价';
+        }
+      }
+      result.blocked = false;
+      result.source = 'peer';
+    }
+  }
+
+  if (result) return finish(asin, result);
+  return {
+    ok: false,
+    message: (desktop && desktop.message) || '抓取失败，请手动填写',
+    diag
+  };
 }
 
 const cache = new Map();
@@ -410,9 +490,9 @@ function finish(asin, data) {
     weightGram: data.weightGram,
     weightText: data.weightText,
     unavailable: !!data.unavailable,
-    hint: data.blocked
+    hint: data.note || (data.blocked
       ? '亚马逊拦截了详情页抓取，仅取到商品名，价格与重量请手动填写'
-      : (data.price ? null : '亚马逊未对该地区返回价格（常见于不直邮中国的商品），请手动填写货值')
+      : (data.price ? null : '亚马逊未对该地区返回价格（常见于不直邮中国的商品），请手动填写货值'))
   };
   if (asin && !data.blocked) {
     if (cache.size > 200) cache.clear();

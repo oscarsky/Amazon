@@ -520,6 +520,7 @@
           $('value').value = d.price;
           $('cur').value = d.currency;
           parts.push('货值 ' + (d.currency === 'USD' ? '$' : '¥') + d.price);
+          if(d.hint){ parts.push(d.hint); full = false; }
         }else{
           parts.push(d.hint || '未取到价格，请手动填写货值');
           full = false;
