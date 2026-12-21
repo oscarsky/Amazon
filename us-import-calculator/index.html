@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#f6f8fc" />
+<title>美国转运进口成本计算器</title>
+<style>
+  :root{
+    --ink:#141d2b;
+    --muted:#6c7889;
+    --line:#e7ebf3;
+    --card:#ffffff;
+    --blue:#2f5cf6;
+    --green:#0e9f6e;
+    --amber:#c2760a;
+    --violet:#6d4bf6;
+    --radius:18px;
+    --shadow:0 12px 32px rgba(20,29,43,.07), 0 2px 6px rgba(20,29,43,.04);
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+    color:var(--ink);
+    background:
+      radial-gradient(900px 460px at 50% -180px, #dce7ff 0%, rgba(220,231,255,0) 72%),
+      linear-gradient(180deg,#f7f9fd,#edf1f8);
+    -webkit-font-smoothing:antialiased;
+    min-height:100vh;
+    padding:44px 18px 80px;
+  }
+  .wrap{max-width:780px;margin:0 auto}
+
+  header{text-align:center;margin-bottom:26px}
+  h1{
+    font-size:25px;line-height:1.3;margin:0 0 8px;
+    letter-spacing:-.4px;font-weight:700;
+  }
+  .sub{margin:0;font-size:13.5px;color:var(--muted);letter-spacing:.2px}
+
+  .card{
+    background:var(--card);
+    border:1px solid var(--line);
+    border-radius:var(--radius);
+    box-shadow:var(--shadow);
+    padding:20px;
+  }
+
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .field{display:flex;flex-direction:column;gap:7px;min-width:0}
+  .field.wide{grid-column:1/-1}
+  .lbl{font-size:12.5px;font-weight:600;color:var(--muted);letter-spacing:.2px}
+
+  .ctl{
+    display:flex;align-items:center;gap:8px;
+    height:46px;padding:0 12px;
+    background:#fbfcfe;border:1px solid var(--line);border-radius:12px;
+    transition:border-color .16s, box-shadow .16s, background .16s;
+  }
+  .ctl:focus-within{
+    background:#fff;border-color:#b9c8ff;
+    box-shadow:0 0 0 4px rgba(47,92,246,.10);
+  }
+  .ctl .pre{font-size:13px;font-weight:700;color:#9aa5b6}
+  .ctl input{
+    flex:1;min-width:0;height:100%;border:0;background:transparent;outline:none;
+    font-family:inherit;font-size:15px;color:var(--ink);
+    font-variant-numeric:tabular-nums;
+  }
+  .ctl input::placeholder{color:#b6bfcd;font-size:14px}
+  .ctl select{
+    border:0;border-left:1px solid var(--line);
+    background:transparent;outline:none;cursor:pointer;
+    font-family:inherit;font-size:14px;color:#3d4a5e;
+    height:26px;padding-left:10px;
+  }
+  input[type=number]::-webkit-outer-spin-button,
+  input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+  input[type=number]{-moz-appearance:textfield}
+
+  .rate-tag{
+    font-size:10.5px;font-weight:700;letter-spacing:.4px;
+    color:var(--green);background:#e8f8f1;border-radius:6px;
+    padding:2px 6px;display:none;white-space:nowrap;
+  }
+  .rate-tag.on{display:inline-block}
+
+  .ctl.off{opacity:.42;pointer-events:none}
+
+  .time-card{
+    display:flex;align-items:center;justify-content:space-between;gap:18px;
+    padding:18px 20px;margin-bottom:14px;
+  }
+  .tc-left{min-width:0}
+  .tc-top{display:flex;align-items:center;gap:9px;margin-bottom:7px}
+  .tc-label{font-size:12.5px;font-weight:600;color:var(--muted);letter-spacing:.2px}
+  .tc-zone{
+    font-size:11px;color:#5a6a84;background:#eff3fb;
+    border:1px solid #e2e9f7;border-radius:999px;padding:2px 9px;
+    letter-spacing:.1px;
+  }
+  .tc-big{
+    font-size:33px;font-weight:700;letter-spacing:-.9px;line-height:1.1;
+    font-variant-numeric:tabular-nums;
+  }
+  .tc-date{
+    font-size:12px;color:var(--muted);margin-top:5px;
+    font-variant-numeric:tabular-nums;
+  }
+  .tc-right{flex:none;text-align:right}
+  .pill{
+    display:inline-flex;align-items:center;gap:6px;
+    font-size:12.5px;font-weight:700;letter-spacing:.2px;
+    padding:6px 12px;border-radius:999px;
+    background:#eef1f6;color:#6c7889;
+  }
+  .pill::before{
+    content:"";width:7px;height:7px;border-radius:50%;
+    background:currentColor;
+  }
+  .pill.open{background:#e8f8f1;color:#0e9f6e}
+  .pill.shut{background:#f1f3f8;color:#8792a4}
+  .tc-hint{font-size:11.5px;color:var(--muted);margin-top:8px}
+  .tc-cn{font-size:11.5px;color:#9aa5b6;margin-top:4px;font-variant-numeric:tabular-nums}
+
+  .results{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
+  .res{
+    background:var(--card);border:1px solid var(--line);border-radius:16px;
+    box-shadow:0 6px 18px rgba(20,29,43,.045);
+    padding:16px 17px;
+  }
+  .res-h{
+    display:flex;align-items:center;gap:7px;
+    font-size:12.5px;font-weight:600;color:var(--muted);letter-spacing:.2px;
+  }
+  .dot{width:7px;height:7px;border-radius:50%;flex:none}
+  .res-v{
+    font-size:27px;font-weight:700;letter-spacing:-.6px;
+    margin:11px 0 8px;font-variant-numeric:tabular-nums;line-height:1.1;
+  }
+  .res-v em{font-style:normal;font-size:13px;font-weight:600;color:var(--muted);margin-left:5px;letter-spacing:0}
+  .res-n{font-size:11.8px;line-height:1.75;color:var(--muted);margin:0;word-break:break-word}
+  .res-n b{color:#3d4a5e;font-weight:600}
+  .warn{color:#b45309}
+
+  .total{
+    grid-column:1/-1;
+    position:relative;overflow:hidden;
+    border-radius:var(--radius);
+    padding:22px 24px;
+    background:radial-gradient(600px 220px at 88% -60%, rgba(84,124,255,.55), rgba(84,124,255,0) 70%),
+               linear-gradient(135deg,#131c2e 0%,#1c2740 55%,#213255 100%);
+    color:#fff;
+    box-shadow:0 18px 40px rgba(19,28,46,.28);
+  }
+  .total-h{font-size:12.5px;font-weight:600;color:rgba(255,255,255,.62);letter-spacing:.3px}
+  .total-v{
+    font-size:42px;font-weight:700;letter-spacing:-1.4px;
+    margin:10px 0 4px;font-variant-numeric:tabular-nums;line-height:1.05;
+  }
+  .total-s{font-size:13px;color:rgba(255,255,255,.62);font-variant-numeric:tabular-nums}
+  .total-b{
+    margin-top:16px;padding-top:14px;
+    border-top:1px solid rgba(255,255,255,.13);
+    font-size:12px;line-height:1.9;color:rgba(255,255,255,.78);
+    font-variant-numeric:tabular-nums;
+  }
+  .total-b span{color:#fff;font-weight:600}
+
+  details.rules{
+    margin-top:16px;background:rgba(255,255,255,.7);
+    border:1px solid var(--line);border-radius:14px;
+    padding:0 18px;
+  }
+  details.rules summary{
+    cursor:pointer;list-style:none;padding:15px 0;
+    font-size:13px;font-weight:600;color:#3d4a5e;
+    display:flex;align-items:center;justify-content:space-between;
+  }
+  details.rules summary::-webkit-details-marker{display:none}
+  details.rules summary::after{content:"＋";color:#9aa5b6;font-weight:600}
+  details.rules[open] summary::after{content:"－"}
+  .rules-body{padding:2px 0 18px;font-size:12.5px;line-height:1.85;color:var(--muted)}
+  .rules-body h4{margin:14px 0 4px;font-size:12.5px;color:#3d4a5e;font-weight:700}
+  .rules-body h4:first-child{margin-top:0}
+  .rules-body p{margin:0}
+  .rules-body table{
+    width:100%;border-collapse:collapse;margin-top:8px;font-size:12px;
+    font-variant-numeric:tabular-nums;
+  }
+  .rules-body th,.rules-body td{
+    text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);
+  }
+  .rules-body th{color:#3d4a5e;font-weight:600;background:#fafbfe}
+  .rules-body td:first-child{width:64px;font-weight:700;color:var(--ink)}
+
+  footer{text-align:center;margin-top:22px;font-size:11.5px;color:#9aa5b6;line-height:1.8}
+
+  @media (max-width:620px){
+    body{padding:30px 14px 64px}
+    h1{font-size:21px}
+    .card{padding:16px}
+    .grid{grid-template-columns:1fr;gap:12px}
+    .field.wide{grid-column:auto}
+    .results{grid-template-columns:1fr}
+    .total-v{font-size:34px}
+    .res-v{font-size:24px}
+    .time-card{flex-direction:column;align-items:flex-start;gap:12px}
+    .tc-right{text-align:left}
+    .tc-big{font-size:30px}
+  }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <h1>美国转运进口成本计算器</h1>
+    <p class="sub">重量换算 · 进境行邮税 · 贵宾会员转运费 · 一键合计</p>
+  </header>
+
+  <section class="card time-card">
+    <div class="tc-left">
+      <div class="tc-top">
+        <span class="tc-label">美国时间</span>
+        <span class="tc-zone">New Castle, DE 19720 · 美东</span>
+      </div>
+      <div class="tc-big" id="usClock">--:--:--</div>
+      <div class="tc-date" id="usDate">—</div>
+    </div>
+    <div class="tc-right">
+      <span class="pill shut" id="openState">计算中</span>
+      <div class="tc-hint" id="openHint">周一至周五 09:00–17:00</div>
+      <div class="tc-cn">北京 <span id="cnClock">--:--</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="grid">
+      <label class="field wide">
+        <span class="lbl">商品名称</span>
+        <div class="ctl">
+          <input id="name" type="text" placeholder="如：羽绒服 / 维生素 / 蓝牙耳机 / 化妆水" autocomplete="off" />
+        </div>
+      </label>
+
+      <label class="field">
+        <span class="lbl">商品货值</span>
+        <div class="ctl">
+          <span class="pre" id="curSign">$</span>
+          <input id="value" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0.00" />
+          <select id="cur">
+            <option value="USD" selected>美元 USD</option>
+            <option value="CNY">人民币 CNY</option>
+          </select>
+        </div>
+      </label>
+
+      <label class="field">
+        <span class="lbl">商品重量</span>
+        <div class="ctl">
+          <input id="weight" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0" />
+          <select id="unit">
+            <option value="lb" selected>磅 lb</option>
+            <option value="oz">盎司 oz</option>
+            <option value="kg">千克 kg</option>
+            <option value="g">克 g</option>
+            <option value="jin">斤</option>
+            <option value="ml">毫升 ml</option>
+            <option value="floz">液量盎司 fl oz</option>
+          </select>
+        </div>
+      </label>
+
+      <label class="field">
+        <span class="lbl">美元汇率 USD→CNY</span>
+        <div class="ctl" id="rateCtl">
+          <span class="pre">¥</span>
+          <input id="rate" type="number" inputmode="decimal" min="0" step="0.01" value="7.10" />
+          <span class="rate-tag" id="rateTag">实时</span>
+        </div>
+      </label>
+
+      <label class="field">
+        <span class="lbl">行邮税税率</span>
+        <div class="ctl">
+          <select id="taxRate" style="border-left:0;padding-left:0">
+            <option value="auto" selected>自动识别（按商品名）</option>
+            <option value="0.13">13%</option>
+            <option value="0.2">20%</option>
+            <option value="0.5">50%</option>
+          </select>
+        </div>
+      </label>
+    </div>
+  </section>
+
+  <div class="results">
+    <article class="res">
+      <div class="res-h"><span class="dot" style="background:#2f5cf6"></span>重量换算</div>
+      <div class="res-v"><span id="kg">0.000</span><em>kg</em></div>
+      <p class="res-n" id="kgNote">—</p>
+    </article>
+
+    <article class="res">
+      <div class="res-h"><span class="dot" style="background:#0e9f6e"></span>进口税</div>
+      <div class="res-v"><span id="tax">¥0.00</span></div>
+      <p class="res-n" id="taxNote">—</p>
+    </article>
+
+    <article class="res" style="grid-column:1/-1">
+      <div class="res-h"><span class="dot" style="background:#c2760a"></span>转运费（贵宾会员）</div>
+      <div class="res-v"><span id="ship">¥0.00</span></div>
+      <p class="res-n" id="shipNote">—</p>
+    </article>
+
+    <article class="total">
+      <div class="total-h">总计＝转运费 ＋ 进口税 ＋ 商品货值</div>
+      <div class="total-v" id="totalCny">¥0.00</div>
+      <div class="total-s" id="totalUsd">≈ $0.00</div>
+      <div class="total-b" id="totalBreak">—</div>
+    </article>
+  </div>
+
+  <details class="rules">
+    <summary>计费与税率规则说明</summary>
+    <div class="rules-body">
+      <h4>贵宾会员转运费</h4>
+      <p>首重 500g：¥75；续重每 100g：¥7.5，不足 100g 按 100g 计。</p>
+
+      <h4>进境物品进口税（行邮税）</h4>
+      <p>进口税 ＝ 完税价格 × 税率，完税价格按商品实际货值折算人民币。个人邮递物品应征税额不超过 ¥50 的予以免征；寄自美国（港澳台以外地区）的个人物品每次限值 ¥1000，超限需退运或按货物报关。</p>
+
+      <table>
+        <thead><tr><th>税率</th><th>典型商品</th></tr></thead>
+        <tbody>
+          <tr><td>13%</td><td>食品饮料、保健品、书报印刷品、计算机/手机/数码产品、玩具、金银制品、家具</td></tr>
+          <tr><td>20%</td><td>服装鞋帽、箱包、家电影音、运动户外、普通化妆品洗护、钟表眼镜、乐器</td></tr>
+          <tr><td>50%</td><td>烟、酒、贵重首饰珠宝玉石、高档化妆品香水、高档手表、高尔夫球具</td></tr>
+        </tbody>
+      </table>
+
+      <h4>单位换算</h4>
+      <p>1 lb = 453.592 g，1 oz = 28.350 g，1 斤 = 500 g。毫升 / 液量盎司为体积单位，按密度 ≈1 g/ml 估算，仅作参考。</p>
+
+      <p style="margin-top:10px">本工具结果为估算参考，最终以海关与转运公司实际核定为准。</p>
+    </div>
+  </details>
+
+  <footer>美国 → 中国 个人物品转运成本估算</footer>
+</main>
+
+<script>
+(function(){
+  var $ = function(id){ return document.getElementById(id); };
+
+  var UNITS = {
+    g:    { f: 1,              label: '克' },
+    kg:   { f: 1000,           label: '千克' },
+    jin:  { f: 500,            label: '斤' },
+    lb:   { f: 453.59237,      label: '磅' },
+    oz:   { f: 28.349523125,   label: '盎司' },
+    ml:   { f: 1,              label: '毫升', vol: true },
+    floz: { f: 29.5735295625,  label: '液量盎司', vol: true }
+  };
+
+  var CATS = [
+    { r:0.50, t:'烟、酒', kw:['烟','香烟','雪茄','电子烟','烟草','酒','红酒','白酒','啤酒','威士忌','白兰地','伏特加','香槟','洋酒','葡萄酒','cigarette','cigar','tobacco','wine','whisky','whiskey','beer','vodka','brandy','liquor','champagne'] },
+    { r:0.50, t:'贵重首饰、珠宝玉石', kw:['珠宝','钻石','翡翠','玉石','宝石','珍珠','铂金','水晶','jewelry','jewellery','jewel','diamond','jade','pearl','gemstone','platinum'] },
+    { r:0.50, t:'高档化妆品（香水等）', kw:['香水','高档化妆品','perfume','fragrance'] },
+    { r:0.50, t:'高尔夫球具、高档手表', kw:['高尔夫','高档手表','名表','golf','rolex','劳力士','欧米茄','omega'] },
+
+    { r:0.13, t:'食品、饮料、保健品', kw:['食品','零食','巧克力','糖果','饼干','坚果','咖啡','茶叶','奶粉','米粉','蜂蜜','橄榄油','保健品','维生素','鱼油','蛋白粉','饮品','果汁','饮料','矿泉水','麦片','调味','food','snack','chocolate','candy','biscuit','cookie','nut','coffee','tea','milk powder','formula','honey','vitamin','supplement','protein','juice','drink','cereal','sauce'] },
+    { r:0.13, t:'书报、刊物及印刷品', kw:['书','图书','书籍','杂志','报纸','印刷品','绘本','book','magazine','newspaper','print'] },
+    { r:0.13, t:'计算机、手机、数码产品', kw:['电脑','笔记本','平板','手机','键盘','鼠标','硬盘','内存','显卡','显示器','相机','摄像机','无人机','路由器','交换机','打印机','电子书','kindle','laptop','computer','tablet','ipad','iphone','phone','keyboard','mouse','hard drive','ssd','monitor','camera','drone','router','printer'] },
+    { r:0.13, t:'玩具、游戏品', kw:['玩具','乐高','积木','模型','手办','拼图','毛绒','toy','lego','model','puzzle','doll'] },
+    { r:0.13, t:'金银及其制品', kw:['黄金','金条','金币','银条','银饰','金银','gold','silver'] },
+    { r:0.13, t:'家具', kw:['家具','沙发','床垫','书桌','椅子','furniture','sofa','mattress','desk','chair'] },
+
+    { r:0.20, t:'纺织品、服装鞋帽箱包', kw:['衣服','服装','上衣','t恤','t-shirt','teeshirt','衬衫','裤','牛仔','裙','外套','大衣','羽绒服','毛衣','卫衣','内衣','袜','帽','围巾','手套','皮带','腰带','鞋','靴','拖鞋','包','背包','手提包','钱包','行李箱','箱包','毛巾','床单','被套','毛毯','窗帘','cloth','shirt','pants','jeans','dress','skirt','jacket','coat','down','sweater','hoodie','underwear','sock','hat','cap','scarf','glove','belt','shoe','sneaker','boot','sandal','bag','backpack','handbag','wallet','luggage','suitcase','towel','bedding','blanket','curtain'] },
+    { r:0.20, t:'家用电器、影音设备', kw:['电视','音响','音箱','耳机','投影','净化器','吸尘器','冰箱','洗衣机','空调','微波炉','电饭煲','咖啡机','吹风机','剃须刀','电动牙刷','按摩仪','tv','television','speaker','headphone','earphone','projector','purifier','vacuum','fridge','refrigerator','washing machine','air conditioner','microwave','rice cooker','coffee machine','hair dryer','shaver','toothbrush','massager'] },
+    { r:0.20, t:'运动用品、户外装备', kw:['自行车','健身','哑铃','瑜伽','球拍','网球','羽毛球','帐篷','露营','睡袋','登山','钓鱼','滑雪','滑板','bike','bicycle','fitness','dumbbell','yoga','racket','tennis','badminton','tent','camping','sleeping bag','hiking','fishing','ski','skateboard'] },
+    { r:0.20, t:'普通化妆品、洗护用品', kw:['化妆品','护肤','面霜','乳液','精华','洗面奶','面膜','眼霜','防晒','口红','唇膏','粉底','彩妆','指甲油','洗发水','沐浴露','cosmetic','skincare','cream','lotion','serum','cleanser','mask','sunscreen','lipstick','foundation','makeup','shampoo','body wash'] },
+    { r:0.20, t:'钟表、眼镜、医疗保健器材', kw:['手表','石英表','机械表','watch','眼镜','隐形眼镜','血压计','血糖仪','体温计','雾化器','轮椅','助听器','blood pressure','glucose','thermometer','glasses','contact lens','hearing aid'] },
+    { r:0.20, t:'乐器及其他用品', kw:['吉他','钢琴','小提琴','尤克里里','guitar','piano','violin','ukulele'] }
+  ];
+  var DEFAULT_CAT = { r:0.20, t:'其他用品' };
+
+  var FIRST_FEE = 75, FIRST_WEIGHT = 500, NEXT_FEE = 7.5, NEXT_STEP = 100, TAX_FREE = 50, LIMIT = 1000;
+
+  function num(v){
+    var x = parseFloat(String(v).replace(/,/g,''));
+    return (isFinite(x) && x > 0) ? x : 0;
+  }
+  function money(n){
+    if(!isFinite(n)) n = 0;
+    return '¥' + n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+  }
+  function grams(n){
+    return (Math.round(n*100)/100).toLocaleString('zh-CN',{maximumFractionDigits:2});
+  }
+
+  function detect(name){
+    var s = (name||'').toLowerCase();
+    if(!s) return null;
+    for(var i=0;i<CATS.length;i++){
+      var c = CATS[i];
+      for(var j=0;j<c.kw.length;j++){
+        if(s.indexOf(c.kw[j]) !== -1) return c;
+      }
+    }
+    return null;
+  }
+
+  function update(){
+    var name  = $('name').value.trim();
+    var input = num($('value').value);
+    var cur   = $('cur').value;
+    var w     = num($('weight').value);
+    var unit  = UNITS[$('unit').value] || UNITS.g;
+    var fx    = num($('rate').value);
+
+    var isCny = (cur === 'CNY');
+    var base  = isCny ? input : input * fx;          /* 完税价格（人民币） */
+    var usd   = isCny ? (fx > 0 ? input / fx : 0) : input;
+
+    $('curSign').textContent = isCny ? '¥' : '$';
+    $('rateCtl').classList.toggle('off', isCny);
+    $('rate').disabled = isCny;
+
+    var g = w * unit.f;
+
+    /* 1. 重量换算 */
+    $('kg').textContent = (g/1000).toFixed(3);
+    var wNote = g > 0 ? '＝ <b>' + grams(g) + ' g</b>（' + grams(w) + ' ' + unit.label + '）' : '请输入商品重量';
+    if(g > 0 && unit.vol) wNote += '<br>体积单位按密度 ≈1 g/ml 估算';
+    $('kgNote').innerHTML = wNote;
+
+    /* 2. 进口税 */
+    var picked = $('taxRate').value;
+    var cat, rate;
+    if(picked === 'auto'){
+      cat = detect(name) || DEFAULT_CAT;
+      rate = cat.r;
+    }else{
+      rate = parseFloat(picked);
+      var guess = detect(name);
+      cat = { r: rate, t: guess ? guess.t + '（手动指定税率）' : '手动指定税率' };
+    }
+
+    var raw  = base * rate;
+    var tax  = raw < TAX_FREE ? 0 : raw;
+
+    $('tax').textContent = money(tax);
+    var lines = [];
+    lines.push('<b>' + cat.t + '</b> · 税率 ' + Math.round(rate*100) + '%');
+    if(base > 0){
+      lines.push('完税价格 ' + money(base) +
+        (isCny ? '（按人民币货值计）' : ' ＝ $' + usd.toFixed(2) + ' × ' + fx.toFixed(2)));
+    }
+    if(base > 0 && tax === 0 && raw > 0){
+      lines.push('<span class="warn">应征 ' + money(raw) + '，未达 ¥50 免征额 → 免征</span>');
+    }
+    if(base > LIMIT){
+      lines.push('<span class="warn">超出个人邮递物品 ¥1000 限值，可能需退运或按货物报关</span>');
+    }
+    $('taxNote').innerHTML = lines.join('<br>');
+
+    /* 3. 转运费 */
+    var ship = 0, billG = 0;
+    if(g > 0){
+      if(g <= FIRST_WEIGHT){
+        ship = FIRST_FEE; billG = FIRST_WEIGHT;
+      }else{
+        var steps = Math.ceil((g - FIRST_WEIGHT) / NEXT_STEP);
+        ship = FIRST_FEE + steps * NEXT_FEE;
+        billG = FIRST_WEIGHT + steps * NEXT_STEP;
+      }
+    }
+    $('ship').textContent = money(ship);
+    var sNote;
+    if(g <= 0){
+      sNote = '请输入商品重量';
+    }else if(g <= FIRST_WEIGHT){
+      sNote = '首重 ¥75 / 500g（计费重量 500 g，未超首重）';
+    }else{
+      var n = Math.ceil((g-FIRST_WEIGHT)/NEXT_STEP);
+      sNote = '首重 ¥75 ＋ 续重 ' + n + ' × ¥7.5（每 100g，不足按 100g 计）<br>计费重量 <b>' + grams(billG) + ' g</b>，实重 ' + grams(g) + ' g';
+    }
+    $('shipNote').innerHTML = sNote;
+
+    /* 4. 总计 */
+    var itemCny = base;
+    var total = itemCny + tax + ship;
+    $('totalCny').textContent = money(total);
+    $('totalUsd').textContent = fx > 0 ? '≈ $' + (total/fx).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}) : '';
+    $('totalBreak').innerHTML =
+      '商品货值 <span>' + money(itemCny) + '</span> ＋ 进口税 <span>' + money(tax) + '</span> ＋ 转运费 <span>' + money(ship) + '</span>';
+  }
+
+  ['name','value','cur','weight','unit','rate','taxRate'].forEach(function(id){
+    var el = $(id);
+    el.addEventListener('input', update);
+    el.addEventListener('change', update);
+  });
+
+  update();
+
+  /* 美国时间与营业状态 */
+  var WD = ['周日','周一','周二','周三','周四','周五','周六'];
+  var WEEK = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  var OPEN_H = 9, CLOSE_H = 17;
+  var TZ = 'America/New_York'; /* New Castle, DE 19720（特拉华州，东部时间） */
+
+  function pad(n){ return n < 10 ? '0' + n : '' + n; }
+
+  function zoned(tz, d){
+    var fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', weekday: 'short'
+    });
+    var o = {};
+    fmt.formatToParts(d).forEach(function(p){ o[p.type] = p.value; });
+    return o;
+  }
+
+  function nextOpenText(wd, minutes){
+    if(wd >= 1 && wd <= 5 && minutes < OPEN_H * 60) return '今日 09:00 开始营业';
+    var day = wd;
+    for(var i = 1; i <= 7; i++){
+      day = (day + 1) % 7;
+      if(day >= 1 && day <= 5) return (i === 1 ? '明日' : WD[day]) + ' 09:00 开始营业';
+    }
+    return '周一至周五 09:00–17:00';
+  }
+
+  function tick(){
+    var now = new Date();
+    var p = zoned(TZ, now);
+    var h = parseInt(p.hour, 10), mi = parseInt(p.minute, 10), s = parseInt(p.second, 10);
+    var wd = WEEK.indexOf(p.weekday);
+
+    $('usClock').textContent = pad(h) + ':' + pad(mi) + ':' + pad(s);
+    $('usDate').textContent = parseInt(p.month, 10) + '月' + parseInt(p.day, 10) + '日 ' + WD[wd];
+
+    var cn = zoned('Asia/Shanghai', now);
+    $('cnClock').textContent = cn.hour + ':' + cn.minute;
+
+    var minutes = h * 60 + mi;
+    var workday = wd >= 1 && wd <= 5;
+    var open = workday && minutes >= OPEN_H * 60 && minutes < CLOSE_H * 60;
+
+    var pill = $('openState');
+    if(open){
+      var left = CLOSE_H * 60 - minutes;
+      pill.textContent = '营业中';
+      pill.className = 'pill open';
+      $('openHint').textContent = '距下班 ' + Math.floor(left / 60) + ' 小时 ' + (left % 60) + ' 分';
+    }else{
+      pill.textContent = '已下班';
+      pill.className = 'pill shut';
+      $('openHint').textContent = nextOpenText(wd, minutes);
+    }
+  }
+
+  tick();
+  setInterval(tick, 1000);
+
+  /* 可选：静默获取实时汇率，失败则保留手动值 */
+  (function(){
+    if(!window.fetch) return;
+    var ctl = new AbortController();
+    var timer = setTimeout(function(){ ctl.abort(); }, 4500);
+    fetch('https://open.er-api.com/v6/latest/USD', { signal: ctl.signal })
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(d){
+        var cny = d && d.rates && d.rates.CNY;
+        if(cny && cny > 0){
+          $('rate').value = cny.toFixed(2);
+          $('rateTag').classList.add('on');
+          update();
+        }
+      })
+      .catch(function(){})
+      .then(function(){ clearTimeout(timer); });
+  })();
+})();
+</script>
+</body>
+</html>
