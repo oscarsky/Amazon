@@ -1595,6 +1595,23 @@ async function scrape(productUrl) {
 
 // ==================== 路由 ====================
 
+// 站点图标（购物袋 + 放大镜，绿色主题）
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#059669"/></linearGradient></defs>
+<rect width="64" height="64" rx="14" fill="url(#g)"/>
+<path d="M18 25h28l-2.4 24.2a4 4 0 0 1-4 3.8H24.4a4 4 0 0 1-4-3.8L18 25z" fill="#fff"/>
+<path d="M25 25v-4a7 7 0 0 1 14 0v4" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/>
+<circle cx="41" cy="41" r="7" fill="#059669" stroke="#fff" stroke-width="3.2"/>
+<path d="M46.2 46.2l5 5" stroke="#fff" stroke-width="3.6" stroke-linecap="round"/>
+</svg>`;
+
+app.get('/favicon.svg', (req, res) => {
+  res.type('image/svg+xml').set('Cache-Control', 'public, max-age=604800').send(FAVICON_SVG);
+});
+app.get('/favicon.ico', (req, res) => {
+  res.type('image/svg+xml').set('Cache-Control', 'public, max-age=604800').send(FAVICON_SVG);
+});
+
 app.get('/', (req, res) => {
   res.type('html').send(INDEX_HTML);
 });
@@ -2142,6 +2159,8 @@ const INDEX_HTML = `<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>亚马逊商品信息采集工具</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="alternate icon" href="/favicon.ico">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: #f0f2f5; color: #1a1a1a; line-height: 1.6; }
