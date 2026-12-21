@@ -1,0 +1,13 @@
+{
+  "name": "usa-import-cost-calculator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "美国转运进口成本计算器（含亚马逊商品抓取）",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js"
+  }
+}

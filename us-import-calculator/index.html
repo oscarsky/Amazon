@@ -88,6 +88,23 @@
 
   .ctl.off{opacity:.42;pointer-events:none}
 
+  .btn{
+    flex:none;
+    border:0;border-radius:9px;
+    background:var(--blue);color:#fff;
+    font-family:inherit;font-size:13px;font-weight:600;
+    padding:8px 15px;cursor:pointer;letter-spacing:.2px;
+    transition:background .16s, opacity .16s;
+  }
+  .btn:hover{background:#2549d8}
+  .btn:disabled{opacity:.5;cursor:default}
+  .hint{
+    font-size:11.5px;line-height:1.7;color:var(--muted);
+    margin:0;min-height:0;word-break:break-word;
+  }
+  .hint.ok{color:var(--green)}
+  .hint.err{color:#c2410c}
+
   .results{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
   .res{
     background:var(--card);border:1px solid var(--line);border-radius:16px;
@@ -182,6 +199,15 @@
 
   <section class="card">
     <div class="grid">
+      <div class="field wide">
+        <span class="lbl">亚马逊商品链接</span>
+        <div class="ctl">
+          <input id="amzUrl" type="url" inputmode="url" placeholder="粘贴 amazon.com/dp/... 商品链接" autocomplete="off" />
+          <button id="fetchBtn" class="btn" type="button">确定</button>
+        </div>
+        <p class="hint" id="fetchNote"></p>
+      </div>
+
       <label class="field wide">
         <span class="lbl">商品名称</span>
         <div class="ctl">
@@ -450,6 +476,78 @@
   });
 
   update();
+
+  /* 亚马逊链接抓取 */
+  function setNote(text, cls){
+    var el = $('fetchNote');
+    el.textContent = text || '';
+    el.className = 'hint' + (cls ? ' ' + cls : '');
+  }
+
+  function fillFromAmazon(){
+    var url = $('amzUrl').value.trim();
+    var btn = $('fetchBtn');
+    if(!url){ setNote('请先粘贴亚马逊商品链接', 'err'); return; }
+
+    btn.disabled = true;
+    setNote('正在抓取商品信息…');
+
+    fetch('/api/parse?url=' + encodeURIComponent(url), { headers: { Accept: 'application/json' } })
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        if(!d || !d.ok){
+          setNote((d && d.message) ? d.message : '抓取失败，请手动填写', 'err');
+          btn.disabled = false;
+          return;
+        }
+
+        var parts = [];
+        var full = true;
+
+        if(d.title){
+          $('name').value = d.title.slice(0, 120);
+          parts.push('名称已填入');
+        }
+
+        if(d.blocked){
+          setNote('已填入商品名称 · ' + d.hint, 'err');
+          update();
+          btn.disabled = false;
+          return;
+        }
+
+        if(d.price && (d.currency === 'USD' || d.currency === 'CNY')){
+          $('value').value = d.price;
+          $('cur').value = d.currency;
+          parts.push('货值 ' + (d.currency === 'USD' ? '$' : '¥') + d.price);
+        }else{
+          parts.push(d.hint || '未取到价格，请手动填写货值');
+          full = false;
+        }
+
+        if(d.weightGram){
+          $('weight').value = Math.round(d.weightGram * 100) / 100;
+          $('unit').value = 'g';
+          parts.push('重量 ' + (d.weightText || '') + ' → ' + Math.round(d.weightGram) + ' g');
+        }else{
+          parts.push('未取到重量，请手动填写');
+          full = false;
+        }
+
+        setNote((full ? '✓ 已抓取：' : '已抓取部分信息：') + parts.join(' · '), full ? 'ok' : '');
+        update();
+        btn.disabled = false;
+      })
+      .catch(function(){
+        setNote('抓取失败：网络异常，请手动填写', 'err');
+        btn.disabled = false;
+      });
+  }
+
+  $('fetchBtn').addEventListener('click', fillFromAmazon);
+  $('amzUrl').addEventListener('keydown', function(e){
+    if(e.key === 'Enter'){ e.preventDefault(); fillFromAmazon(); }
+  });
 
   /* 可选：静默获取实时汇率，失败则保留手动值 */
   (function(){
