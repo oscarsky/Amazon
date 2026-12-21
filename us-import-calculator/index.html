@@ -86,6 +86,8 @@
   }
   .rate-tag.on{display:inline-block}
 
+  .ctl.off{opacity:.42;pointer-events:none}
+
   .results{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
   .res{
     background:var(--card);border:1px solid var(--line);border-radius:16px;
@@ -188,10 +190,14 @@
       </label>
 
       <label class="field">
-        <span class="lbl">商品货值（美元）</span>
+        <span class="lbl">商品货值</span>
         <div class="ctl">
-          <span class="pre">$</span>
+          <span class="pre" id="curSign">$</span>
           <input id="value" type="number" inputmode="decimal" min="0" step="0.01" value="120" />
+          <select id="cur">
+            <option value="USD" selected>美元 USD</option>
+            <option value="CNY">人民币 CNY</option>
+          </select>
         </div>
       </label>
 
@@ -213,7 +219,7 @@
 
       <label class="field">
         <span class="lbl">美元汇率 USD→CNY</span>
-        <div class="ctl">
+        <div class="ctl" id="rateCtl">
           <span class="pre">¥</span>
           <input id="rate" type="number" inputmode="decimal" min="0" step="0.01" value="7.10" />
           <span class="rate-tag" id="rateTag">实时</span>
@@ -353,10 +359,19 @@
 
   function update(){
     var name  = $('name').value.trim();
-    var usd   = num($('value').value);
+    var input = num($('value').value);
+    var cur   = $('cur').value;
     var w     = num($('weight').value);
     var unit  = UNITS[$('unit').value] || UNITS.g;
     var fx    = num($('rate').value);
+
+    var isCny = (cur === 'CNY');
+    var base  = isCny ? input : input * fx;          /* 完税价格（人民币） */
+    var usd   = isCny ? (fx > 0 ? input / fx : 0) : input;
+
+    $('curSign').textContent = isCny ? '¥' : '$';
+    $('rateCtl').classList.toggle('off', isCny);
+    $('rate').disabled = isCny;
 
     var g = w * unit.f;
 
@@ -378,7 +393,6 @@
       cat = { r: rate, t: guess ? guess.t + '（手动指定税率）' : '手动指定税率' };
     }
 
-    var base = usd * fx;
     var raw  = base * rate;
     var tax  = raw < TAX_FREE ? 0 : raw;
 
@@ -386,7 +400,8 @@
     var lines = [];
     lines.push('<b>' + cat.t + '</b> · 税率 ' + Math.round(rate*100) + '%');
     if(base > 0){
-      lines.push('完税价格 ' + money(base) + ' ＝ $' + usd.toFixed(2) + ' × ' + fx.toFixed(2));
+      lines.push('完税价格 ' + money(base) +
+        (isCny ? '（按人民币货值计）' : ' ＝ $' + usd.toFixed(2) + ' × ' + fx.toFixed(2)));
     }
     if(base > 0 && tax === 0 && raw > 0){
       lines.push('<span class="warn">应征 ' + money(raw) + '，未达 ¥50 免征额 → 免征</span>');
@@ -428,7 +443,7 @@
       '商品货值 <span>' + money(itemCny) + '</span> ＋ 进口税 <span>' + money(tax) + '</span> ＋ 转运费 <span>' + money(ship) + '</span>';
   }
 
-  ['name','value','weight','unit','rate','taxRate'].forEach(function(id){
+  ['name','value','cur','weight','unit','rate','taxRate'].forEach(function(id){
     var el = $(id);
     el.addEventListener('input', update);
     el.addEventListener('change', update);
