@@ -98,7 +98,7 @@ async function getAmazonSession(force) {
  * 抓取亚马逊商品页面（直接获取源码，不走验证流程）
  */
 async function fetchAmazon(productUrl) {
-  // 规范化 URL，强制 zh_CN + CNY，配送至中国
+  // 规范化 URL，强制 zh_CN + CNY，配送至中国（价格另从美国站页取美元原价）
   const parsed = new URL(productUrl);
   parsed.searchParams.set('language', 'zh_CN');
   parsed.searchParams.set('currency', 'CNY');
@@ -829,7 +829,10 @@ function parseVariants($) {
  * 把英文文本翻译成中文（用于亚马逊未提供中文翻译的商品）
  * 主用 MyMemory 免费接口，Google 兜底；失败则原样返回
  */
+const translateCache = new Map(); // 原文 -> 中文，避免重复调用和消耗额度
+
 async function translateChunk(chunk) {
+  // 1) MyMemory 直连
   try {
     const r = await axios.get('https://api.mymemory.translated.net/get', {
       params: { q: chunk, langpair: 'en|zh-CN' },
@@ -838,6 +841,21 @@ async function translateChunk(chunk) {
     const t = r.data && r.data.responseData && r.data.responseData.translatedText;
     if (t && !/MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID/i.test(t)) return t;
   } catch (e) { /* ignore */ }
+  // 2) MyMemory 每日额度用尽时，经 ScraperAPI 换出口 IP 再试
+  const key = (process.env.SCRAPERAPI_KEY || '').trim();
+  if (key) {
+    try {
+      const target = 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(chunk) + '&langpair=en|zh-CN';
+      const r = await axios.get('https://api.scraperapi.com', {
+        params: { api_key: key, url: target },
+        timeout: 7000, validateStatus: () => true,
+        transformResponse: (x) => x,
+      });
+      const data = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+      const t = data && data.responseData && data.responseData.translatedText;
+      if (t && !/MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID/i.test(t)) return t;
+    } catch (e) { /* ignore */ }
+  }
   return null;
 }
 
@@ -845,6 +863,7 @@ async function translateToZh(text) {
   if (!text) return text;
   const s = String(text);
   if (/[\u4e00-\u9fa5]/.test(s)) return text;
+  if (translateCache.has(s)) return translateCache.get(s);
 
   // MyMemory（国内可访问），按句子/空格切块
   const parts = [];
@@ -858,6 +877,12 @@ async function translateToZh(text) {
   }
   if (rest) parts.push(rest);
 
+  const remember = (zh) => {
+    if (translateCache.size > 1000) translateCache.clear();
+    translateCache.set(s, zh);
+    return zh;
+  };
+
   try {
     const out = [];
     for (const p of parts) {
@@ -866,7 +891,7 @@ async function translateToZh(text) {
       out.push(t);
     }
     const joined = out.join('').trim();
-    if (/[\u4e00-\u9fa5]/.test(joined)) return joined;
+    if (/[\u4e00-\u9fa5]/.test(joined)) return remember(joined);
   } catch (e) { /* fall through to google */ }
 
   try {
@@ -876,7 +901,7 @@ async function translateToZh(text) {
     });
     if (Array.isArray(r.data) && Array.isArray(r.data[0])) {
       const o = r.data[0].map(x => (x && x[0]) || '').join('');
-      if (/[\u4e00-\u9fa5]/.test(o)) return o;
+      if (/[\u4e00-\u9fa5]/.test(o)) return remember(o);
     }
   } catch (e) { /* ignore */ }
   return text;
@@ -892,7 +917,7 @@ async function translateToZh(text) {
 function normalizeSplitPrice(v) {
   if (!v) return v;
   const s = cleanText(String(v));
-  const m = s.match(/^(CNY|CN¥|¥|\$|USD|EUR|GBP)\s*([\d,]+?)(\d{2})$/);
+  const m = s.match(/^(US\$|CN¥|CNY|USD|\$|¥)\s*([\d,]+?)(\d{2})$/);
   if (!m) return s;
   if (/[.,]/.test(m[2])) return s; // 已有千分位/小数点，保持原样
   const sym = (m[1] === '¥' || m[1] === 'CN¥') ? 'CNY' : m[1];
@@ -901,17 +926,50 @@ function normalizeSplitPrice(v) {
 
 function parsePriceDetail($) {
   let total = null, unit = null, shipping = null, importFee = null;
+  // 只在商品主区域取价，避免推荐位（带 pf_rd_ 链接）的价格混进来
+  const root = $('#ppd').length ? $('#ppd') : $;
 
-  // 方法1: apexPriceToPay 通常就是应付总价
-  const apex = $('.apexPriceToPay .a-offscreen').first();
-  if (apex.length) {
-    const v = cleanText(apex.text());
-    if (v && /\d/.test(v)) total = v;
+  // 从任意文本中提取金额（兼容 "$58.99"、"US$4995"、以及带后缀的 "… with 15 percent savings"）
+  const money = (text) => {
+    const s = cleanText(text);
+    const m = s.match(/(?:US\$|CN¥|CNY|USD|\$|¥)\s*[\d,]+(?:\.\d{1,2})?/);
+    if (!m) return null;
+    let str = m[0].replace(/\s+/g, ' ').trim();
+    const sp = str.match(/^(US\$|CN¥|CNY|USD|\$|¥)\s*([\d,]+)$/);
+    if (sp) {
+      const digits = sp[2].replace(/,/g, '');
+      if (digits.length > 2 && !/^0/.test(digits)) str = sp[1] + ' ' + digits.slice(0, -2) + '.' + digits.slice(-2);
+    }
+    return str;
+  };
+
+  // 优先使用划线原价（List Price）：有折扣时显示折扣前价格
+  let listPrice = null;
+  const listSels = [
+    '.basisPrice .a-offscreen',
+    '#listPrice',
+    '.a-text-price[data-a-strike="true"] .a-offscreen',
+  ];
+  for (const sel of listSels) {
+    const v = money(root.find(sel).first().text());
+    if (v) { listPrice = v; break; }
+  }
+
+  // 当前价格
+  const priceCands = [
+    root.find('.apex-pricetopay-value .a-offscreen').first().text(),
+    root.find('#corePrice_feature_div .a-offscreen').first().text(),
+    root.find('#corePriceDisplay_desktop_feature_div .a-price .a-offscreen').first().text(),
+    root.find('#apex-pricetopay-accessibility-label').first().text(),
+    root.find('.priceToPay .a-offscreen').first().text(),
+  ];
+  for (const c of priceCands) {
+    const v = money(c);
+    if (v) { total = v; break; }
   }
 
   // 方法2: 通过"總計/总计/Total"等标签所在行找价格
-  // 价格可能是 .a-offscreen（主价格），也可能是 tr 里同 row 下的任何 CNY/¥/$ 文本（如总计行）
-  $('.a-color-secondary').each((_, el) => {
+  root.find('.a-color-secondary').each((_, el) => {
     const label = cleanText($(el).text());
     let key = null;
     if (/總計|总计|^Total$/i.test(label)) key = 'total';
@@ -922,15 +980,8 @@ function parsePriceDetail($) {
     if (key) {
       const $row = $(el).closest('.a-row, tr');
       if (!$row.length) return;
-      // 优先 .a-offscreen（主价格标签里的）
-      let priceEl = $row.find('.a-offscreen').first();
-      // 兜底：找同 row 里任何包含 "CNY" / "¥" / "$" 的 span
-      if (!priceEl.length) {
-        priceEl = $row.find('span').filter((_, s) => /(?:CNY|¥|\$)\s*[\d.,]+/.test(cleanText($(s).text()))).first();
-      }
-      if (!priceEl.length) return;
-      const val = cleanText(priceEl.text());
-      if (!val || !/\d/.test(val)) return;
+      const val = money($row.find('.a-offscreen').first().text()) || money($row.text());
+      if (!val) return;
       if (key === 'total' && !total) total = val;
       else if (key === 'unit' && !unit) unit = val;
       else if (key === 'shipping' && !shipping) shipping = val;
@@ -938,12 +989,23 @@ function parsePriceDetail($) {
     }
   });
 
-  // 兜底：原来的单价选择器
-  if (!unit) {
-    const priceEl = $('.a-price .a-offscreen').first();
-    if (priceEl.length) unit = cleanText(priceEl.text());
+  // 兜底：扫描价格标签，跳过单价（$0.98 / count）等干扰项
+  if (!unit && !total) {
+    root.find('.a-price .a-offscreen').each((_, el) => {
+      if (unit) return;
+      const $p = $(el).closest('.a-price');
+      if ($p.hasClass('apex-priceperunit-value') || $p.closest('.contains-ppu, .pricePerUnit, .apex-priceperunit-value').length) return;
+      const v = money($(el).text());
+      if (v) unit = v;
+    });
   }
   if (!total) total = unit;
+  if (!unit) unit = total;
+  // 有划线原价时优先展示原价（折扣前）
+  if (listPrice) {
+    total = listPrice;
+    unit = listPrice;
+  }
 
   return {
     total: normalizeSplitPrice(total),
@@ -1305,7 +1367,7 @@ async function fetchVariantMainImages(asins, capMs) {
  * 主采集流程
  */
 async function scrape(productUrl) {
-  const DEADLINE = Date.now() + 23500; // 平台网关 30s，留足余量避免超时
+  const DEADLINE = Date.now() + 20500; // 平台网关 30s，留足余量避免超时
   const html = await fetchAmazon(productUrl);
   const $ = cheerio.load(html);
   // 英文页用于找 A+ 品牌介绍视频，和后续解析/变体图抓取并行，不额外拖慢
@@ -1315,7 +1377,13 @@ async function scrape(productUrl) {
   const titleEl = $('#productTitle');
   let title = cleanText(t2s(titleEl.text().trim()));
 
-  const priceDetail = parsePriceDetail($);
+  let priceDetail = parsePriceDetail($);
+  const priceDbg = {
+    ppd: $('#ppd').length,
+    basis: ($('#ppd .basisPrice .a-offscreen, .basisPrice .a-offscreen').first().text() || '').trim().slice(0, 30),
+    core: ($('#corePrice_feature_div .a-offscreen').first().text() || '').trim().slice(0, 30),
+    disp: ($('#corePriceDisplay_desktop_feature_div .a-price .a-offscreen').first().text() || '').trim().slice(0, 30),
+  };
 
   const brand = parseBrand($);
   const dimensions = parseDimensions($);
@@ -1324,11 +1392,17 @@ async function scrape(productUrl) {
   let bullets = parseSizeWeightSpecs($);
   const specDbg = { local: bullets.length, proxy: -1 };
   const needDims = () => !bullets.length || !bullets.some(s => /尺寸/.test(s));
-  // 本地页的 Measurements 常是懒加载：缺尺寸时提前并行抓一份完整页来补（与其他任务重叠，不拖慢）
-  const specsPagePromise = (needDims() && currentAsin)
-    ? fetchScraperApiPage('https://www.amazon.com/dp/' + currentAsin + '?language=en_US&currency=USD&shipToCountry=US')
-    : null;
+  // 美国站页面只抓一次：既用于补 Measurements，也用于取美元原价
+  const usPageUrl = currentAsin
+    ? 'https://www.amazon.com/dp/' + currentAsin + '?language=en_US&currency=USD&shipToCountry=US'
+    : '';
+  const specsPagePromise = (needDims() && usPageUrl) ? fetchScraperApiPage(usPageUrl) : null;
   specDbg.start = !!specsPagePromise;
+  // 价格统一展示美国站美元原价（有折扣时取划线 List Price）：复用同一份页面，不阻塞后续流程
+  let usdPricePromise = null;
+  if (usPageUrl && (!priceDetail.total || /CNY|¥/.test(priceDetail.total || ''))) {
+    usdPricePromise = specsPagePromise || fetchScraperApiPage(usPageUrl);
+  }
 
   // 英文页：尽早开始翻译（与变体图、视频并行），避免最后时间不够
   const translatePromise = (title && !/[\u4e00-\u9fa5]/.test(title))
@@ -1427,6 +1501,7 @@ async function scrape(productUrl) {
   if (dimKeys.length) {
     const seenNames = new Set();
     const list = [];
+    const variantAsins = [];
     for (const k of dimKeys) {
       // 口味维度：即使当前规格下显示 UNAVAILABLE，其它规格仍可购买，需要保留
       const flavorDim = /flavor|flavour|scent|taste|口味|风味/i.test(k);
@@ -1454,6 +1529,31 @@ async function scrape(productUrl) {
         if (!img && swatchOrder.length === list.length) img = swatchMap[swatchOrder[i]];
         if (!img) img = v.asin === currentAsin ? fallbackImg : (imgMap[v.asin] || fallbackImg);
         variants.push({ name: v.name, image: img });
+        variantAsins.push(v.asin);
+      }
+      // 型号始终保留原英文：中文页把型号翻译成中文时，用英文页同 ASIN 的原名替换
+      if (variants.some(v => /[\u4e00-\u9fa5]/.test(v.name))) {
+        let enDims = null;
+        try {
+          const capEn = Math.max(900, Math.min(2600, DEADLINE - Date.now() - 6000));
+          const enHtml2 = await withTimeout(enHtmlPromise, capEn);
+          if (enHtml2) enDims = parseTwisterDims(enHtml2);
+          if (!enDims && currentAsin) {
+            enDims = await withTimeout(fetchUsTwisterDims(currentAsin), Math.max(1200, Math.min(3000, DEADLINE - Date.now() - 5000)));
+          }
+        } catch (e) { /* ignore */ }
+        if (enDims) {
+          const enByAsin = new Map();
+          Object.values(enDims).forEach(arr => (arr || []).forEach(v => {
+            if (v && v.defaultAsin && v.dimensionValueDisplayText) {
+              enByAsin.set(String(v.defaultAsin).toUpperCase(), cleanText(v.dimensionValueDisplayText));
+            }
+          }));
+          variants.forEach((v, i) => {
+            const en = enByAsin.get(variantAsins[i] || '');
+            if (en && !/[\u4e00-\u9fa5]/.test(en)) v.name = en;
+          });
+        }
       }
     }
   }
@@ -1622,7 +1722,7 @@ async function scrape(productUrl) {
   let translated = false;
   if (translatePromise) {
     try {
-      const res = await withTimeout(translatePromise, Math.max(1500, Math.min(6000, DEADLINE - Date.now() - 1000)));
+      const res = await withTimeout(translatePromise, Math.max(800, Math.min(5000, DEADLINE - Date.now() - 600)));
       if (res && res.zhTitle && /[\u4e00-\u9fa5]/.test(res.zhTitle)) {
         title = res.zhTitle;
         if (Array.isArray(res.zhBullets) && res.zhBullets.length) bullets = res.zhBullets;
@@ -1674,7 +1774,21 @@ async function scrape(productUrl) {
     } catch (e) { /* ignore */ }
   }
 
-  return { title, price: priceDetail.total, priceDetail, bullets, images, video: videoResult, brand, dimensions, variants, url: productUrl, _debug: { galleryInCount: initial.length, galleryFinal: galleryImgs.length, variantCount: variants.length, translated, videoDebug: lastVideoDebug, specs: specDbg } };
+  // 合并美国站美元原价（页面在前面已并行抓取）
+  if (usdPricePromise) {
+    try {
+      const page = await withTimeout(usdPricePromise, Math.max(600, Math.min(5000, DEADLINE - Date.now() - 800)));
+      if (page) {
+        const pdUs = parsePriceDetail(cheerio.load(page));
+        if (pdUs && pdUs.total && /(?:\$|USD)/.test(pdUs.total) && !/CNY|¥/.test(pdUs.total)) {
+          priceDetail = pdUs;
+          priceDbg.usd = pdUs.total;
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  return { title, price: priceDetail.total, priceDetail, bullets, images, video: videoResult, brand, dimensions, variants, url: productUrl, _debug: { galleryInCount: initial.length, galleryFinal: galleryImgs.length, variantCount: variants.length, translated, videoDebug: lastVideoDebug, specs: specDbg, priceDbg } };
 }
 
 // ==================== 路由 ====================
@@ -2457,7 +2571,9 @@ function clearAll(){
   });
   currentImages = [];
   ['dlSelBtn','dlAllBtn'].forEach(id=>{const el=document.getElementById(id); if(el) el.style.display='none';});
-  const pw = document.getElementById('progressWrap'); if(pw) pw.style.display='none';
+  const pw = document.getElementById('progressWrap');
+  if(pw){ pw.classList.remove('active'); pw.style.display = ''; }
+  const pf = document.getElementById('progressFill'); if(pf) pf.style.width = '0%';
   const eg = document.getElementById('errorGuide'); if(eg) eg.style.display='none';
   const pp = document.getElementById('pastePanel'); if(pp) pp.style.display='none';
   const ph = document.getElementById('pasteHtml'); if(ph) ph.value='';
@@ -2538,9 +2654,11 @@ function startProgress(){
   const wrap = document.getElementById('progressWrap');
   const fill = document.getElementById('progressFill');
   const txt = document.getElementById('progressText');
+  wrap.style.display = ''; // 清除「清空」时设置的内联隐藏
   wrap.classList.add('active');
   let p = 0;
   fill.style.width = '0%';
+  fill.style.background = '';
   const stages = [
     {max:15, text:'正在连接亚马逊服务器...'},
     {max:45, text:'正在抓取商品页面...'},
