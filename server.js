@@ -398,6 +398,13 @@ function parseSizeWeightSpecs($) {
     if (idx > 0) add(t.slice(0, idx), t.slice(idx + 1));
   });
 
+  // 页面右侧「Measurements / 测量值」表格（懒加载侧边栏，可能不在上述容器里）
+  $('table.prodDetTable tr').each((_, tr) => {
+    const th = cleanText($(tr).find('th').first().text());
+    const td = cleanText($(tr).find('td').first().text());
+    if (th && td) add(th, td);
+  });
+
   return out;
 }
 
@@ -1275,18 +1282,11 @@ async function scrape(productUrl) {
 
   const priceDetail = parsePriceDetail($);
 
-  let bullets = [];
-  $('#feature-bullets li span').each((_, el) => {
-    const txt = cleanText(t2s($(el).text().trim()));
-    if (txt && !txt.startsWith('查看')) bullets.push(txt);
-  });
-
   const brand = parseBrand($);
   const dimensions = parseDimensions($);
 
-  // 「关于此商品」改为尺寸/重量数据（盎司自动换算成 kg）
-  const specs = parseSizeWeightSpecs($);
-  if (specs.length) bullets = specs;
+  // 「关于此商品」不再使用 Amazon 的营销卖点，改为 Measurements / 测量值信息（重量统一换算成 kg）
+  const bullets = parseSizeWeightSpecs($);
 
   // 英文页：尽早开始翻译（与变体图、视频并行），避免最后时间不够
   const translatePromise = (title && !/[\u4e00-\u9fa5]/.test(title))
