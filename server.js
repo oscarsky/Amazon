@@ -77,7 +77,7 @@ async function getAmazonSession(force) {
     try {
       const r = await axios.get(ep, {
         headers: buildHeaders(),
-        timeout: 7000,
+        timeout: 4500,
         decompress: true,
         validateStatus: () => true,
       });
@@ -110,7 +110,7 @@ async function fetchAmazon(productUrl) {
   // 语言/币种 cookie：不携带会拿到英文 UI + 美元价
   const LOCALE_COOKIE = 'lc-main=zh_CN; i18n-prefs=CNY';
   // 平台网关 30s 超时：抓取阶段最多用 16s，剩余留给变体图与翻译
-  const fetchDeadline = Date.now() + 16000;
+  const fetchDeadline = Date.now() + 14000;
   let sessionCk = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0 && Date.now() > fetchDeadline) break;
@@ -328,8 +328,20 @@ function ozToKg(text) {
     .replace(/(\d+(?:\.\d+)?)\s*(?:pounds?|lbs?)\b/gi, (m, n) => fmt(parseFloat(n) * 0.45359237))
     .replace(/(\d+(?:\.\d+)?)\s*磅/g, (m, n) => fmt(parseFloat(n) * 0.45359237))
     // 已是公制重量，统一写成 kg
-    .replace(/(\d+(?:\.\d+)?)\s*(?:公斤|千克|kg)/gi, (m, n) => fmt(parseFloat(n)))
+    .replace(/(\d+(?:\.\d+)?)\s*(?:公斤|千克)/g, (m, n) => fmt(parseFloat(n)))
+    .replace(/(\d+(?:\.\d+)?)\s*(?:kg|kilograms?|kilogrammes?)\b/gi, (m, n) => fmt(parseFloat(n)))
     .replace(/(\d+(?:\.\d+)?)\s*(?:克|grams?\b|g\b)/gi, (m, n) => fmt(parseFloat(n) / 1000));
+}
+
+/**
+ * 英寸尺寸换算成 cm（如 11.22"D x 8.03"W x 5.51"H -> 28.5 x 20.4 x 14 cm）
+ */
+function inchesToCm(text) {
+  const m = String(text || '').match(/(\d+(?:\.\d+)?)\s*(?:"|”|inch(?:es)?|英寸)\s*[DWH]?\s*[x×]\s*(\d+(?:\.\d+)?)\s*(?:"|”|inch(?:es)?|英寸)\s*[DWH]?\s*[x×]\s*(\d+(?:\.\d+)?)\s*(?:"|”|inch(?:es)?|英寸)/i);
+  if (!m) return null;
+  return [m[1], m[2], m[3]]
+    .map(n => String(Math.round(parseFloat(n) * 2.54 * 10) / 10))
+    .join(' x ') + ' cm';
 }
 
 /**
@@ -338,10 +350,11 @@ function ozToKg(text) {
 function parseSizeWeightSpecs($) {
   const out = [];
   const seen = new Set();
-  const LABEL = /^(item weight|product dimensions|package dimensions|unit count|liquid volume|number of items|net content|volume|商品重量|物品重量|产品重量|商品尺寸|包装尺寸|净含量|容量|尺寸|重量|单件重量|单位数量|单位计数|液体容量|液体体积|商品数量)$/i;
+  const LABEL = /^(item weight|item dimensions(?: d x w x h)?|product dimensions(?: d x w x h)?|package dimensions(?: d x w x h)?|unit count|liquid volume|number of items|net content|volume|商品重量|物品重量|产品重量|商品尺寸|包装尺寸|净含量|容量|尺寸|重量|单件重量|单位数量|单位计数|液体容量|液体体积|商品数量)$/i;
   const normalize = (l) => {
     const s = String(l).trim();
     if (/item weight/i.test(s)) return '商品重量';
+    if (/item dimensions/i.test(s)) return '商品尺寸';
     if (/product dimensions/i.test(s)) return '商品尺寸';
     if (/package dimensions/i.test(s)) return '包装尺寸';
     if (/unit count/i.test(s)) return '单位数量';
@@ -381,7 +394,7 @@ function parseSizeWeightSpecs($) {
       out.push(l + '：' + (kg !== v0 ? `${zh}（${kg}）` : zh));
       return;
     }
-    out.push(l + '：' + ozToKg(v0));
+    out.push(l + '：' + (inchesToCm(v0) || ozToKg(v0)));
   };
 
   // 商品信息表格（技术参数 / 详情表）
@@ -999,6 +1012,7 @@ function runFfmpegLocal(inputPath, outPath, maxMs) {
  * 自己下载 HLS 分片再本地转封装：避开 ffmpeg 直连 CDN 容易超时的问题
  */
 let lastVideoDebug = null;
+const specsProxyCache = new Map();
 async function downloadHlsToMp4(m3u8Url, maxMs) {
   const t0 = Date.now();
   const remaining = () => maxMs - (Date.now() - t0);
@@ -1096,10 +1110,13 @@ async function downloadHlsToMp4(m3u8Url, maxMs) {
  * 启动视频转换：优先自己下分片再本地转封装，失败再用 ffmpeg 直连兜底
  */
 function startVideoConversion(m3u8Url, budgetMs) {
+  const t0 = Date.now();
   return (async () => {
-    const p = await downloadHlsToMp4(m3u8Url, Math.max(4000, budgetMs - 5000));
+    const p = await downloadHlsToMp4(m3u8Url, Math.max(4000, budgetMs - 3500));
     if (p) return p;
-    return convertVideoToMp4(m3u8Url, 6000);
+    const left = budgetMs - (Date.now() - t0);
+    if (left < 3500) return null;
+    return convertVideoToMp4(m3u8Url, left);
   })();
 }
 
@@ -1131,6 +1148,23 @@ function parseTwisterDims(html) {
     if (all && typeof all === 'object') return all;
   } catch (e) { /* ignore */ }
   return null;
+}
+
+/**
+ * 通过 ScraperAPI 抓整页 HTML（用于补齐亚马逊懒加载的 Measurements 区块）
+ */
+async function fetchScraperApiPage(url) {
+  const key = (process.env.SCRAPERAPI_KEY || '').trim();
+  if (!key) return '';
+  try {
+    const r = await axios.get('https://api.scraperapi.com', {
+      params: { api_key: key, url, country_code: 'us' },
+      timeout: 8000, validateStatus: () => true, maxContentLength: 12 * 1024 * 1024,
+    });
+    return r.status === 200 && typeof r.data === 'string' ? r.data : '';
+  } catch (e) {
+    return '';
+  }
 }
 
 /**
@@ -1271,11 +1305,12 @@ async function fetchVariantMainImages(asins, capMs) {
  * 主采集流程
  */
 async function scrape(productUrl) {
-  const DEADLINE = Date.now() + 26000; // 平台网关 30s，留 4s 余量
+  const DEADLINE = Date.now() + 23500; // 平台网关 30s，留足余量避免超时
   const html = await fetchAmazon(productUrl);
   const $ = cheerio.load(html);
   // 英文页用于找 A+ 品牌介绍视频，和后续解析/变体图抓取并行，不额外拖慢
   const enHtmlPromise = fetchAmazonEnglish(productUrl);
+  const currentAsin = ((productUrl.match(/\/dp\/([A-Z0-9]{10})/i) || [])[1] || '').toUpperCase();
 
   const titleEl = $('#productTitle');
   let title = cleanText(t2s(titleEl.text().trim()));
@@ -1286,7 +1321,14 @@ async function scrape(productUrl) {
   const dimensions = parseDimensions($);
 
   // 「关于此商品」不再使用 Amazon 的营销卖点，改为 Measurements / 测量值信息（重量统一换算成 kg）
-  const bullets = parseSizeWeightSpecs($);
+  let bullets = parseSizeWeightSpecs($);
+  const specDbg = { local: bullets.length, proxy: -1 };
+  const needDims = () => !bullets.length || !bullets.some(s => /尺寸/.test(s));
+  // 本地页的 Measurements 常是懒加载：缺尺寸时提前并行抓一份完整页来补（与其他任务重叠，不拖慢）
+  const specsPagePromise = (needDims() && currentAsin)
+    ? fetchScraperApiPage('https://www.amazon.com/dp/' + currentAsin + '?language=en_US&currency=USD&shipToCountry=US')
+    : null;
+  specDbg.start = !!specsPagePromise;
 
   // 英文页：尽早开始翻译（与变体图、视频并行），避免最后时间不够
   const translatePromise = (title && !/[\u4e00-\u9fa5]/.test(title))
@@ -1304,7 +1346,7 @@ async function scrape(productUrl) {
   let videoPromise = null;
   let convertMs = 0;
   if (!video && mainVideo && mainVideo.stream720) {
-    convertMs = Math.max(2000, Math.min(22000, DEADLINE - Date.now() - 2500));
+    convertMs = Math.max(2000, Math.min(19000, DEADLINE - Date.now() - 2500));
     if (convertMs >= 3000) videoPromise = startVideoConversion(mainVideo.convert480 || mainVideo.stream720, convertMs);
   }
 
@@ -1358,7 +1400,6 @@ async function scrape(productUrl) {
   //    每个值都带 defaultAsin，其真实图片 = 对应 ASIN 商品页主图
   let twisterDims = parseTwisterDims(html);
   let dimKeys = twisterDims ? pickVariantDimKeys(twisterDims) : [];
-  const currentAsin = ((productUrl.match(/\/dp\/([A-Z0-9]{10})/i) || [])[1] || '').toUpperCase();
   // 中国配送页会隐藏/置灰「无法发往中国」的型号；改用美国站数据补齐全部在售型号
   const cnIncomplete = twisterDims && (
     dimKeys.length === 0 ||
@@ -1554,7 +1595,7 @@ async function scrape(productUrl) {
   }
   if (!video) video = mainVideo;
   if (video && video.stream720 && !videoPromise) {
-    convertMs = Math.max(2000, Math.min(22000, DEADLINE - Date.now() - 2000));
+    convertMs = Math.max(2000, Math.min(19000, DEADLINE - Date.now() - 2000));
     if (convertMs >= 3000) videoPromise = startVideoConversion(video.convert480 || video.stream720, convertMs);
   }
 
@@ -1590,7 +1631,50 @@ async function scrape(productUrl) {
     } catch (e) { /* ignore */ }
   }
 
-  return { title, price: priceDetail.total, priceDetail, bullets, images, video: videoResult, brand, dimensions, variants, url: productUrl, _debug: { galleryInCount: initial.length, galleryFinal: galleryImgs.length, variantCount: variants.length, translated, videoDebug: lastVideoDebug } };
+  // 中文页的「Measurements / 测量值」常是懒加载（缺尺寸），用英文页 / 第三方代理补齐
+  const mergeSpecs = (extra) => {
+    if (!Array.isArray(extra) || !extra.length) return;
+    const labelOf = (s) => s.split('：')[0];
+    const map = new Map(bullets.map(s => [labelOf(s), s]));
+    for (const s of extra) {
+      const k = labelOf(s);
+      const cur = map.get(k);
+      if (!cur) map.set(k, s);
+      // 中文页重量没换算成 kg 时，用英文页的替换
+      else if (k === '商品重量' && !/\d\s*kg/i.test(cur)) map.set(k, s);
+    }
+    bullets = Array.from(map.values());
+  };
+  const needMore = () => !bullets.length || !bullets.some(s => /尺寸/.test(s));
+  if (needMore()) {
+    try {
+      const cached = specsProxyCache.get(currentAsin);
+      if (cached) {
+        mergeSpecs(cached);
+      } else if (specsPagePromise && DEADLINE - Date.now() > 2500) {
+        const page = await withTimeout(specsPagePromise, Math.max(800, Math.min(7000, DEADLINE - Date.now() - 1000)));
+        if (page) {
+          const extra = parseSizeWeightSpecs(cheerio.load(page));
+          specDbg.proxy = extra.length;
+          if (extra.length) {
+            if (specsProxyCache.size > 200) specsProxyCache.clear();
+            specsProxyCache.set(currentAsin, extra);
+            mergeSpecs(extra);
+          }
+        } else {
+          specDbg.proxy = -3;
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+  if (needMore() && DEADLINE - Date.now() > 1500) {
+    try {
+      const enHtml = await withTimeout(enHtmlPromise, Math.max(600, Math.min(2200, DEADLINE - Date.now() - 600)));
+      if (enHtml) mergeSpecs(parseSizeWeightSpecs(cheerio.load(enHtml)));
+    } catch (e) { /* ignore */ }
+  }
+
+  return { title, price: priceDetail.total, priceDetail, bullets, images, video: videoResult, brand, dimensions, variants, url: productUrl, _debug: { galleryInCount: initial.length, galleryFinal: galleryImgs.length, variantCount: variants.length, translated, videoDebug: lastVideoDebug, specs: specDbg } };
 }
 
 // ==================== 路由 ====================
@@ -2174,6 +2258,8 @@ const INDEX_HTML = `<!DOCTYPE html>
   .search-box button { padding: 12px 28px; background: #ff9900; color: #fff; border: none; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; transition: background .2s; white-space: nowrap; }
   .search-box button:hover { background: #e88a00; }
   .search-box button:disabled { background: #ccc; cursor: not-allowed; }
+  .search-box button.clear-btn { background: #fff; color: #666; border: 1px solid #d0d0d0; }
+  .search-box button.clear-btn:hover { background: #f5f5f5; color: #333; }
 
   /* 进度条 */
   .progress-wrap { display: none; background: #fff; border-radius: 12px; padding: 16px 20px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
@@ -2264,8 +2350,9 @@ const INDEX_HTML = `<!DOCTYPE html>
   </header>
 
   <div class="search-box">
-    <input id="urlInput" type="text" placeholder="请输入亚马逊或 iHerb 商品链接，例如 https://www.amazon.com/dp/xxxx" value="https://www.amazon.com/dp/B0F1TFC28B">
+    <input id="urlInput" type="text" placeholder="请输入亚马逊或 iHerb 商品链接，例如 https://www.amazon.com/dp/xxxx">
     <button id="scrapeBtn" onclick="doScrape()">开始采集</button>
+    <button id="clearBtn" class="clear-btn" onclick="clearAll()">清除</button>
   </div>
 
   <!-- 手动粘贴源码（用于 Cloudflare 拦截的站点） -->
@@ -2355,6 +2442,28 @@ let currentImages = [];
 let progressTimer = null;
 
 function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),1800);}
+
+// 清空输入和所有采集结果，回到初始状态
+function clearAll(){
+  const input = document.getElementById('urlInput');
+  input.value = '';
+  ['fTitle','fBrand','fSku','fPrice'].forEach(id=>{
+    const el = document.getElementById(id);
+    if(el){ el.textContent = '等待采集...'; el.classList.add('placeholder'); }
+  });
+  [['fBullets','等待采集...'],['fImages','等待采集...'],['fVideo','暂无视频'],['fSkuImages','等待采集...']].forEach(([id,txt])=>{
+    const el = document.getElementById(id);
+    if(el){ el.innerHTML = txt; el.classList.add('placeholder'); }
+  });
+  currentImages = [];
+  ['dlSelBtn','dlAllBtn'].forEach(id=>{const el=document.getElementById(id); if(el) el.style.display='none';});
+  const pw = document.getElementById('progressWrap'); if(pw) pw.style.display='none';
+  const eg = document.getElementById('errorGuide'); if(eg) eg.style.display='none';
+  const pp = document.getElementById('pastePanel'); if(pp) pp.style.display='none';
+  const ph = document.getElementById('pasteHtml'); if(ph) ph.value='';
+  input.focus();
+  toast('已清空');
+}
 
 async function copyText(text,btn){
   if(!text){return;}
@@ -2813,15 +2922,7 @@ async function pickSavedDir(){
   fsIdb('set', h);
   return h;
 }
-// 视频用「保存文件」对话框，可直接存到桌面等位置
-async function pickVideoFile(){
-  return window.showSaveFilePicker({
-    id: 'product-video-save',
-    suggestedName: 'amazon_product_video.mp4',
-    types: [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }],
-  });
-}
-// 优先用上次文件夹，没有才弹选择框（弹框也会定位到上次目录）
+// 视频和图片共用「上次的文件夹」；没有保存过才弹一次选择框
 async function acquireDir(){
   return (await getSavedDir(true)) || (await pickSavedDir());
 }
@@ -2945,32 +3046,17 @@ async function downloadSelectedImages(){
   await downloadImageList(urls, document.getElementById('dlSelBtn'));
 }
 
-// 选好位置后立刻创建可写流：大视频下载可能耗时几十秒，句柄状态会过期
-async function openVideoWritable(fh){
-  if(!fh) return null;
-  try{ return await fh.createWritable(); }
-  catch(e){ toast('所选位置不可写（' + e.message + '），将保存到浏览器下载目录'); return null; }
-}
-
-async function saveVideoBlob(blob, writable, fh){
-  if(writable){
+// 视频统一存到「上次的文件夹」，同名直接覆盖（不弹保存对话框，也就不会提示重名）
+async function saveVideoToDir(blob, dir){
+  if(dir){
     try{
-      await writable.write(blob);
-      await writable.close();
-      if(fh){
-        try{
-          const f = await fh.getFile();
-          if(blob.size && f.size !== blob.size) throw new Error('写入不完整（' + f.size + '/' + blob.size + ' 字节）');
-        }catch(e){ if(/写入不完整/.test(e.message)) throw e; }
-      }
-      toast('视频已保存');
+      await writeBlobToDir(dir, 'amazon_product_video.mp4', blob);
+      toast('视频已保存（同名文件已覆盖）');
       return;
     }catch(e){
-      try{ await writable.abort(); }catch(_){}
-      toast('所选位置写入失败（' + e.message + '），已改为浏览器默认下载');
+      toast('文件夹写入失败（' + e.message + '），已改为浏览器默认下载');
     }
   }
-  // 浏览器不支持保存对话框 / 所选文件被占用或云端同步冲突时，退回普通下载
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'amazon_product_video.mp4';
@@ -2984,12 +3070,9 @@ async function saveVideoBlob(blob, writable, fh){
 async function downloadVideoUrl(urlEnc, btn){
   const url = decodeURIComponent(urlEnc);
   const orig = btn.innerHTML;
-  let fh = null, writable = null;
-  if(window.showSaveFilePicker){
-    try{ fh = await pickVideoFile(); }
-    catch(e){ if(e.name !== 'AbortError') toast('无法选择保存位置: ' + e.message); return; }
-    writable = await openVideoWritable(fh);
-  }
+  let dir = null;
+  try{ dir = await acquireDir(); }
+  catch(e){ if(e && e.name === 'AbortError') return; }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 保存中...';
   try{
@@ -3005,13 +3088,11 @@ async function downloadVideoUrl(urlEnc, btn){
     }
     if(!resp.ok){
       const j = await resp.json().catch(()=>({}));
-      if(writable){ try{ await writable.abort(); }catch(_){} }
       toast(j.error || '下载失败');
       return;
     }
-    await saveVideoBlob(await resp.blob(), writable, fh);
+    await saveVideoToDir(await resp.blob(), dir);
   }catch(e){
-    if(writable){ try{ await writable.abort(); }catch(_){} }
     toast('下载失败: ' + e.message);
   }
   finally{ btn.disabled = false; btn.innerHTML = orig; }
@@ -3019,49 +3100,39 @@ async function downloadVideoUrl(urlEnc, btn){
 
 async function downloadVideoFile(pathEnc, btn){
   const orig = btn.innerHTML;
-  let fh = null, writable = null;
-  if(window.showSaveFilePicker){
-    try{ fh = await pickVideoFile(); }
-    catch(e){ if(e.name !== 'AbortError') toast('无法选择保存位置: ' + e.message); return; }
-    writable = await openVideoWritable(fh);
-  }
+  let dir = null;
+  try{ dir = await acquireDir(); }
+  catch(e){ if(e && e.name === 'AbortError') return; }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 保存中...';
   try{
     const resp = await fetch('/api/video_download?file=' + pathEnc);
     if(!resp.ok){
       const j = await resp.json().catch(()=>({}));
-      if(writable){ try{ await writable.abort(); }catch(_){} }
       toast(j.error || '下载失败');
       return;
     }
-    await saveVideoBlob(await resp.blob(), writable, fh);
+    await saveVideoToDir(await resp.blob(), dir);
   }catch(e){
-    if(writable){ try{ await writable.abort(); }catch(_){} }
     toast('下载失败: ' + e.message);
   }
   finally{ btn.disabled = false; btn.innerHTML = orig; }
 }
 
 async function downloadVideo(m3u8, btn){
-  let fh = null, writable = null;
-  if(window.showSaveFilePicker){
-    try{ fh = await pickVideoFile(); }
-    catch(e){ if(e.name !== 'AbortError') toast('无法选择保存位置: ' + e.message); return; }
-    writable = await openVideoWritable(fh);
-  }
+  let dir = null;
+  try{ dir = await acquireDir(); }
+  catch(e){ if(e && e.name === 'AbortError') return; }
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> 转换中...';
   try{
     const resp = await fetch('/api/video',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:m3u8})});
     if(!resp.ok){
       const j=await resp.json().catch(()=>({}));
-      if(writable){ try{ await writable.abort(); }catch(_){} }
       toast(j.error||'下载失败'); btn.disabled=false; btn.textContent='⬇ 下载视频'; return;
     }
-    await saveVideoBlob(await resp.blob(), writable, fh);
+    await saveVideoToDir(await resp.blob(), dir);
   }catch(e){
-    if(writable){ try{ await writable.abort(); }catch(_){} }
     toast('下载失败: '+e.message);
   }
   finally{ btn.disabled=false; btn.textContent='⬇ 下载视频'; }
