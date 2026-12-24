@@ -2465,8 +2465,8 @@ const INDEX_HTML = `<!DOCTYPE html>
 
   <div class="search-box">
     <input id="urlInput" type="text" placeholder="请输入亚马逊或 iHerb 商品链接，例如 https://www.amazon.com/dp/xxxx">
-    <button id="scrapeBtn" onclick="doScrape()">开始采集</button>
     <button id="clearBtn" class="clear-btn" onclick="clearAll()">清除</button>
+    <button id="scrapeBtn" onclick="doScrape()">开始采集</button>
   </div>
 
   <!-- 手动粘贴源码（用于 Cloudflare 拦截的站点） -->
